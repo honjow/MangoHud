@@ -28,7 +28,9 @@ bool BatteryStats::current_now_usable(float i_ua)
 
 void BatteryStats::refresh_state(int index)
 {
-    const string status = read_line(battPath[index] + "/status");
+    // On Steam Frame, the charger status is stable while the fuel gauge sign flaps near full.
+    const auto deckard_status = read_line((fs::path(deckard_charger_path) / "battery_status").string());
+    const string status = deckard_status.empty() ? read_line(battPath[index] + "/status") : deckard_status;
     if (sample_paths[index] != battPath[index] || state[index] != status) {
         capacity_samples[index] = {};
         current_now_vec.clear();
@@ -100,11 +102,13 @@ void BatteryStats::numBattery() {
     current_now_vec.clear();
 
     for (const auto& path : { fs::path(power_supply_path), fs::path(deckard_charger_path) }) {
-        if (!fs::exists(path))
+        std::error_code iterator_ec;
+        if (!fs::exists(path, iterator_ec))
             continue;
 
         const bool is_deckard = path == fs::path(deckard_charger_path);
-        for (auto& p : fs::directory_iterator(path)) {
+        for (fs::directory_iterator it(path, iterator_ec), end; !iterator_ec && it != end; it.increment(iterator_ec)) {
+            auto& p = *it;
             string fileName = p.path().filename();
             if (batteryCount < battery_count_max &&
                 (is_deckard ? fileName.find("BAT") != std::string::npos : is_system_battery(p.path()))) {
@@ -118,6 +122,8 @@ void BatteryStats::numBattery() {
                 battPath[batteryCount++] = p.path();
             }
         }
+        if (iterator_ec)
+            SPDLOG_DEBUG("Failed to iterate {}: {}", fs::path(path).string(), iterator_ec.message());
     }
 
     batt_count = batteryCount;
@@ -188,7 +194,8 @@ float BatteryStats::battery_power(int index, float v_uv)
 {
     const string& syspath = battPath[index];
     float value = 0.0f;
-    if (fs::exists(syspath + "/power_now")) {
+    std::error_code ec;
+    if (fs::exists(syspath + "/power_now", ec)) {
         if (read_value(syspath + "/power_now", value) && std::fabs(value) <= 200e6f) {
             capacity_samples[index] = {};
             return std::fabs(value) / 1e6f;
@@ -202,15 +209,20 @@ float BatteryStats::battery_power(int index, float v_uv)
 
 float BatteryStats::getPower() {
     float power_w = 0.0f;
-    const bool deckard = fs::exists(fs::path(deckard_power_path) / "vph");
+    std::error_code ec;
+    const bool deckard = fs::exists(fs::path(deckard_power_path) / "vph", ec);
     current_status.clear();
+    const auto deckard_status = deckard ? read_line((fs::path(deckard_charger_path) / "battery_status").string()) : std::string{};
     bool deckard_active = batt_count > 0;
     for (int i = 0; i < batt_count; ++i) {
         refresh_state(i);
         // Steam Frame's rail power is system consumption, not charging power.
         if (deckard) {
-            deckard_active &= !state[i].empty() && state[i] != "Charging" &&
-                              state[i] != "Unknown" && state[i] != "Full";
+            // Preserve the legacy rail reading if charger status is unavailable.
+            // Prefer explicit charger status near full, where the fuel gauge may flap.
+            deckard_active &= deckard_status.empty() ?
+                !state[i].empty() && state[i] != "Charging" && state[i] != "Unknown" && state[i] != "Full" :
+                deckard_status == "Discharging";
             current_status = state[i];
             continue;
         }

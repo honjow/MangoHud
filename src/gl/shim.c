@@ -166,9 +166,11 @@ CREATE_FWD(void*, eglGetPlatformDisplayEXT,
      const intptr_t* attrib_list),
      platform, native_display, attrib_list)
 CREATE_FWD(unsigned int, eglSwapBuffers, (void* dpy, void* surf), dpy, surf)
+CREATE_FWD(unsigned int, eglSwapInterval, (void* dpy, int interval), dpy, interval)
 CREATE_FWD(void*, eglGetProcAddress, (const char* procName), procName)
 CREATE_FWD(int, eglTerminate, (void *display), display)
 CREATE_FWD(unsigned int, eglDestroyContext, (void *dpy, void *ctx), dpy, ctx)
+CREATE_FWD(unsigned int, eglDestroySurface, (void *dpy, void *surf), dpy, surf)
 
 #undef CREATE_FWD
 #undef CREATE_FWD_VOID
@@ -188,7 +190,9 @@ static struct func_ptr hooks[] = {
     ADD_HOOK(glXSwapBuffersMscOML),
 #endif
     ADD_HOOK(eglDestroyContext),
+    ADD_HOOK(eglDestroySurface),
     ADD_HOOK(eglSwapBuffers),
+    ADD_HOOK(eglSwapInterval),
     ADD_HOOK(eglGetPlatformDisplay),
     ADD_HOOK(eglGetPlatformDisplayEXT),
     ADD_HOOK(eglGetDisplay),
@@ -205,6 +209,13 @@ static void* find_hook(const char *name)
 {
     if (!name)
         return NULL;
+
+#ifdef HAVE_WAYLAND_COLOR_TRACKING
+    extern void* mangohud_find_wayland_ptr(const char* name);
+    void* wayland_hook = mangohud_find_wayland_ptr(name);
+    if (wayland_hook)
+        return wayland_hook;
+#endif
 
     for (unsigned i = 0; i < ARRAY_SIZE(hooks); i++)
     {
@@ -273,19 +284,12 @@ static void save_and_consume_real_dlerror()
     memcpy(error_override, recent_error, error_length + 1);
 }
 
-void* dlsym(void *handle, const char *name)
+MANGOHUD_DLSYM_ATTRIBUTES void* dlsym(void *handle, const char *name)
 {
     void *hook = find_hook(name);
 
-    if (!hook && handle == RTLD_NEXT) {
-        void *caller = __builtin_extract_return_addr(__builtin_return_address(0));
-        void *fn_ptr = real_dlsym_next_from(caller, name);
-        if (fn_ptr)
-            return fn_ptr;
-    }
-
     if (!hook)
-        return real_dlsym(handle, name);
+        MANGOHUD_MUSTTAIL return get_next_dlsym()(handle, name);
 
     save_and_consume_real_dlerror();
     // const char* dlsym_enabled = getenv("MANGOHUD_DLSYM");

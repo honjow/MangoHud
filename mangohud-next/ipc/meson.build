@@ -1,4 +1,5 @@
-sdbus_dep = dependency('libsystemd', 'libelogind')
+subproject('basu', default_options: ['default_library=static', 'werror=false', 'libcap=disabled'])
+sdbus_dep = dependency('basu')
 
 ipc_inc = include_directories('.')
 
@@ -6,6 +7,7 @@ ipc_abi_inputs = files(
   'client.h',
   'ipc.h',
   'ipc_client.h',
+  '../render/colors.h',
   'protocol.h',
   'client.cpp',
   'ipc.cpp',
@@ -40,6 +42,7 @@ ipc_lib = static_library(
                  vkroots_dep,
                  mangohud_version_dep,
                  dep_vulkan_utility_libraries],
+  gnu_symbol_visibility: 'hidden',
   cpp_args: wayland_wsi_args,
   include_directories: [inc_common],
 )

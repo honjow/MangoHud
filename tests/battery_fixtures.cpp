@@ -307,7 +307,11 @@ static void deckard_semantics() {
     near(f.stats.getPower(), 0, "Deckard rail is not presented as charging power");
     write(p / "status", "Full"); near(f.stats.getPower(), 0, "Deckard full remains zero");
     write(p / "status", "Not charging"); write(power / "bl_power", "3");
-    near(f.stats.getPower(), 15, "Deckard retains upstream not-charging rail power");
+    near(f.stats.getPower(), 15, "Deckard retains legacy not-charging rail power");
+    write(charger / "battery_status", "Charging"); write(p / "status", "Discharging");
+    near(f.stats.getPower(), 0, "Stable charger status overrides flapping fuel gauge");
+    write(charger / "battery_status", "Discharging"); write(p / "status", "Charging");
+    near(f.stats.getPower(), 15, "Stable discharge status preserves real rail power");
     write(charger / "battery_percent", "120"); near(f.stats.getPercent(), 100, "Deckard percentage bounded");
 }
 static void percent_bounds_and_mixed_units() {

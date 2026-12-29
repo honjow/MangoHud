@@ -77,7 +77,13 @@ public:
         if (!enabled)
             return 0.0f;
 
-        tracefs_iterate_raw_events(tep, instance, nullptr, 0, records_walk, this);
+        // Every read opens, maps and closes the trace buffer of each CPU.
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_read >= gpu_metrics_update_period) {
+            tracefs_iterate_raw_events(tep, instance, nullptr, 0, records_walk, this);
+            last_read = now;
+        }
+
         return static_cast<float>(bytes) / (1024.0f * 1024.0f * 1024.0f);
     }
 
@@ -86,6 +92,7 @@ private:
     struct tracefs_instance* instance = nullptr;
     struct tep_handle* tep = nullptr;
     unsigned long long bytes = 0;
+    std::chrono::steady_clock::time_point last_read;
     bool enabled = false;
 
     static int records_walk(struct tep_event*, struct tep_record* record, int, void* context)
@@ -168,13 +175,17 @@ float MSM_DPU::get_vram_used() {
 }
 
 std::ifstream MSM_DPU::open_thermal_zone(const std::string& type) {
+    std::error_code ec;
     std::ifstream file;
     const fs::path sysfs_thermal = "/sys/class/thermal";
 
-    if (!fs::exists(sysfs_thermal))
+    if (!fs::exists(sysfs_thermal, ec))
         return file;
 
-    for (auto& entry : fs::directory_iterator(sysfs_thermal)) {
+    std::error_code iterator_ec;
+    for (fs::directory_iterator it(sysfs_thermal, iterator_ec), end;
+         !iterator_ec && it != end; it.increment(iterator_ec)) {
+        auto& entry = *it;
         if (!entry.path().filename().string().starts_with("thermal_zone"))
             continue;
 
@@ -189,18 +200,24 @@ std::ifstream MSM_DPU::open_thermal_zone(const std::string& type) {
             SPDLOG_INFO("thermal: using {} input: {}", type, (entry.path() / "temp").string());
         return file;
     }
+    if (iterator_ec)
+        SPDLOG_DEBUG("Failed to iterate {}: {}", fs::path(sysfs_thermal).string(), iterator_ec.message());
 
     return file;
 }
 
 std::ifstream MSM_DPU::open_core_clock() {
+    std::error_code ec;
     std::ifstream file;
     const fs::path sysfs_devfreq = "/sys/class/devfreq";
 
-    if (!fs::exists(sysfs_devfreq))
+    if (!fs::exists(sysfs_devfreq, ec))
         return file;
 
-    for (auto& entry : fs::directory_iterator(sysfs_devfreq)) {
+    std::error_code iterator_ec;
+    for (fs::directory_iterator it(sysfs_devfreq, iterator_ec), end;
+         !iterator_ec && it != end; it.increment(iterator_ec)) {
+        auto& entry = *it;
         std::string name = entry.path().filename().string();
         if (!name.ends_with(".gpu"))
             continue;
@@ -211,18 +228,24 @@ std::ifstream MSM_DPU::open_core_clock() {
             SPDLOG_INFO("devfreq: using gpu clock input: {}", cur_freq.string());
         return file;
     }
+    if (iterator_ec)
+        SPDLOG_DEBUG("Failed to iterate {}: {}", fs::path(sysfs_devfreq).string(), iterator_ec.message());
 
     return file;
 }
 
 std::ifstream MSM_DPU::open_load() {
+    std::error_code ec;
     std::ifstream file;
     fs::path drm_dir = fs::path("/sys/class/drm") / drm_node / "device/drm";
 
-    if (!fs::exists(drm_dir))
+    if (!fs::exists(drm_dir, ec))
         return file;
 
-    for (auto& entry : fs::directory_iterator(drm_dir)) {
+    std::error_code iterator_ec;
+    for (fs::directory_iterator it(drm_dir, iterator_ec), end;
+         !iterator_ec && it != end; it.increment(iterator_ec)) {
+        auto& entry = *it;
         std::string name = entry.path().filename().string();
         if (!name.starts_with("card"))
             continue;
@@ -233,6 +256,8 @@ std::ifstream MSM_DPU::open_load() {
             SPDLOG_INFO("debugfs: using msm load input: {}", perf_now.string());
         return file;
     }
+    if (iterator_ec)
+        SPDLOG_DEBUG("Failed to iterate {}: {}", fs::path(drm_dir).string(), iterator_ec.message());
 
     return file;
 }

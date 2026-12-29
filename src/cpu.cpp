@@ -242,6 +242,11 @@ bool CPUStats::UpdateCPUData()
     if (cpu_count < m_cpuData.size())
         m_cpuData.resize(cpu_count);
 
+    m_cpuDataTotal.max_core_load = 0;
+    for (const auto& data : m_cpuData)
+        if (data.percent > m_cpuDataTotal.max_core_load)
+            m_cpuDataTotal.max_core_load = data.percent;
+
     m_cpuPeriod = (double)m_cpuData[0].totalPeriod / m_cpuData.size();
     m_updatedCPUs = true;
     return ret;
@@ -571,7 +576,13 @@ static bool find_input(const std::string& path, const char* input_prefix, std::s
             file.erase(uscore, std::string::npos);
             input = path + "/" + file + "_input";
             //9 characters should not overflow the 32-bit int
-            return std::stoi(read_line(input).substr(0, 9)) > 0;
+            int value = 0;
+            if (!try_stoi(value, read_line(input).substr(0, 9))) {
+                // unreadable: do not leave a dead input behind, GetCpuFile() falls back to the thermal zones
+                input.clear();
+                return false;
+            }
+            return value > 0;
         }
     }
     return false;
@@ -584,6 +595,11 @@ static bool find_fallback_input(const std::string& path, const char* input_prefi
         return false;
 
     std::sort(files.begin(), files.end());
+    // ls() matches by prefix, so "temp1" also lists temp10_input, which sorts before temp1_input
+    auto exact = std::find(files.begin(), files.end(), std::string(input_prefix) + "_input");
+    if (exact != files.end())
+        std::iter_swap(files.begin(), exact);
+
     for (auto& file : files) {
         if (!ends_with(file, "_input"))
             continue;
@@ -595,12 +611,16 @@ static bool find_fallback_input(const std::string& path, const char* input_prefi
 }
 
 static void check_thermal_zones(std::string& path, std::string& input) {
+    std::error_code ec;
     std::string sysfs_thermal = "/sys/class/thermal/";
 
-    if (!fs::exists(sysfs_thermal))
+    if (!fs::exists(sysfs_thermal, ec))
         return;
 
-    for (auto& d : fs::directory_iterator(sysfs_thermal)) {
+    std::error_code iterator_ec;
+    for (fs::directory_iterator it(sysfs_thermal, iterator_ec), end;
+         !iterator_ec && it != end; it.increment(iterator_ec)) {
+        auto& d = *it;
         if (d.path().filename().string().substr(0, 12) != "thermal_zone")
             continue;
 
@@ -613,17 +633,23 @@ static void check_thermal_zones(std::string& path, std::string& input) {
 
         return;
     }
+    if (iterator_ec)
+        SPDLOG_DEBUG("Failed to iterate {}: {}", fs::path(sysfs_thermal).string(), iterator_ec.message());
 }
 
 static void find_cpu_thermal_zones(std::vector<std::string>& inputs) {
+    std::error_code ec;
     std::string sysfs_thermal = "/sys/class/thermal/";
 
-    if (!fs::exists(sysfs_thermal))
+    if (!fs::exists(sysfs_thermal, ec))
         return;
 
     std::regex cpu_thermal("cpu\\d+(-top)?-thermal");
 
-    for (auto& d : fs::directory_iterator(sysfs_thermal)) {
+    std::error_code iterator_ec;
+    for (fs::directory_iterator it(sysfs_thermal, iterator_ec), end;
+         !iterator_ec && it != end; it.increment(iterator_ec)) {
+        auto& d = *it;
         if (d.path().filename().string().substr(0, 12) != "thermal_zone")
             continue;
 
@@ -635,6 +661,8 @@ static void find_cpu_thermal_zones(std::vector<std::string>& inputs) {
         if (file_exists(input))
             inputs.push_back(input);
     }
+    if (iterator_ec)
+        SPDLOG_DEBUG("Failed to iterate {}: {}", fs::path(sysfs_thermal).string(), iterator_ec.message());
 
     std::sort(inputs.begin(), inputs.end());
 }
@@ -717,7 +745,7 @@ bool CPUStats::GetCpuFile() {
             if (!file)
                 continue;
 
-            SPDLOG_INFO("thermal: using cpu temp input: {}", temp_input);
+            SPDLOG_DEBUG("thermal: using cpu temp input: {}", temp_input);
             m_cpuTempFiles.push_back(file);
         }
 
@@ -728,7 +756,7 @@ bool CPUStats::GetCpuFile() {
         return false;
     }
 
-    SPDLOG_INFO("hwmon: using input: {}", input);
+    SPDLOG_DEBUG("hwmon: using input: {}", input);
     m_cpuTempFile = fopen(input.c_str(), "r");
 
     return true;
@@ -753,7 +781,7 @@ bool CPUStats::GetPlatformFanFile() {
             continue;
         m_platformFanDivisor = divisor;
 
-        SPDLOG_INFO("hwmon: using platform fan input: {}", input);
+        SPDLOG_DEBUG("hwmon: using platform fan input: {}", input);
         m_platformFanFile = fopen(input.c_str(), "r");
         return m_platformFanFile != nullptr;
     }
@@ -952,7 +980,7 @@ void CPUStats::get_cpu_cores_types() {
         }
     }
 
-    SPDLOG_INFO("cpu vendor: {}", vendor);
+    SPDLOG_DEBUG("cpu vendor: {}", vendor);
 
     if (vendor == "GenuineIntel")
         get_cpu_cores_types_intel();
@@ -1054,7 +1082,7 @@ void CPUStats::get_cpu_cores_types_arm() {
 
         try {
             core_type = arm_cores.at(val);
-            SPDLOG_INFO("found {} core", core_type);
+            SPDLOG_DEBUG("found {} core", core_type);
         }
         catch(const std::out_of_range& ex) {
             SPDLOG_WARN("unknown cpu part {}", val);

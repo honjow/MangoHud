@@ -11,26 +11,18 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
     - name: 'Checkout'
-      uses: actions/checkout@v3
+      uses: actions/checkout@v7
+      with:
+        persist-credentials: false
     - name: 'Install prerequisites'
       run: |
         sudo apt-get update
-        source ./build_deps.sh
-        DEPS_NO_I386="$(printf '%s' "$DEPS_DEBIAN" \
-          | tr ',' '\n' \
-          | grep -v ':i386' \
-          | tr '\n' ' ')"
-        sudo apt-get -o Acquire::Queue-Mode=access install -y \
-          $DEPS_NO_I386 \
-          appstream \
-          libcmocka-dev \
-          libglfw3-dev \
-          sudo \
-          git
+        sudo bash .github/ci/install-deps.sh
     - name: 'Install Meson'
       run: |
         MESON_MIN_VERSION="$(sed -n "s/.*meson_version:[[:space:]]*'>=\([^']*\)'.*/\1/p" meson.build)"
         python3 -m pip install --user --break-system-packages "meson>=${MESON_MIN_VERSION}"
+        export PATH="$HOME/.local/bin:$PATH"
         echo "$HOME/.local/bin" >> "$GITHUB_PATH"
         meson --version
     - name: 'Install clang'
@@ -58,5 +50,7 @@ jobs:
           --werror
     - name: 'Build'
       run: meson compile -C ./builddir || ninja -C ./builddir
+    - name: 'Test'
+      run: meson test -C ./builddir --print-errorlogs
     - name: 'Install'
       run: meson install -C ./builddir --destdir "$PWD/install-root"

@@ -3,23 +3,77 @@
 #include "server.h"
 #include "ipc_abi_hash.h"
 
+#include <cstdlib>
+#include <filesystem>
+#include <sys/stat.h>
 #include <utility>
 
 class IPCServer;
 
+static std::string resolve_wayland_display(pid_t pid, const char* display)
+{
+    if (!display || display[0] != '/')
+        return display ? display : "";
+
+    const auto client_path = "/proc/" + std::to_string(pid) + "/root" + display;
+    struct stat client_socket{};
+    if (stat(client_path.c_str(), &client_socket) != 0 || !S_ISSOCK(client_socket.st_mode))
+        return display;
+
+    auto matches = [&](const std::filesystem::path& path) {
+        struct stat socket{};
+        return stat(path.c_str(), &socket) == 0 &&
+               socket.st_dev == client_socket.st_dev && socket.st_ino == client_socket.st_ino;
+    };
+    if (matches(display))
+        return display;
+
+    if (const auto* runtime = std::getenv("XDG_RUNTIME_DIR")) {
+        std::error_code error;
+        const std::filesystem::directory_iterator end;
+        for (std::filesystem::directory_iterator it(runtime, error); !error && it != end; it.increment(error))
+            if (matches(it->path()))
+                return it->path().string();
+    }
+    return client_path;
+}
+
 static OutputMode configured_output_mode(MangoHudServer* server)
 {
     if (!server || !server->config)
-        return OutputMode::App;
+        return OutputMode::Inject;
 
     const auto& output = server->config->get<std::string>("output");
     if (output == "app")
         return OutputMode::App;
     if (output == "layer")
         return OutputMode::Layer;
+    if (output == "inject")
+        return OutputMode::Inject;
 
-    SPDLOG_ERROR("invalid output mode '{}', expected 'app' or 'layer'", output);
-    return OutputMode::App;
+    SPDLOG_ERROR("invalid output mode '{}', expected 'app', 'layer' or 'inject'", output);
+    return OutputMode::Inject;
+}
+
+void Client::update_active_gpu(int64_t minor)
+{
+    if (minor == app_render_minor)
+        return;
+
+    int idx = -1;
+    if (minor >= 0 && server && server->metrics) {
+        const auto gpus = server->available_gpus();
+        for (size_t i = 0; i < gpus.size(); ++i) {
+            if (gpus[i]->render_minor == minor) {
+                idx = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+
+    SPDLOG_DEBUG("client {} render minor changed from {} to {} (GPU index {})", pid, app_render_minor, minor, idx);
+    app_render_minor = minor;
+    active_gpu_index.store(idx, std::memory_order_relaxed);
 }
 
 Client::Client(pid_t pid_, IPCServer* ipc_, MangoHudServer* server_, sd_bus* bus_)
@@ -66,89 +120,7 @@ void Client::init(std::shared_ptr<Client>& shared) {
     setup_handshake("import_failed", &import_failed_slot,
                     &Client::on_import_failed, shared);
 
-    stop_eventfd = eventfd(0, EFD_CLOEXEC);
-    if (stop_eventfd < 0) { set_dead(); return; }
-
-    work_eventfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (work_eventfd < 0) { set_dead(); return; }
-
-    event = nullptr;
-    int r = sd_event_new(&event);
-    if (r < 0) {
-        SPDLOG_ERROR("sd_event_new {} ({})", r, strerror(-r));
-        set_dead();
-        return;
-    }
-
-    r = sd_bus_attach_event(bus, event, 0);
-    if (r < 0) {
-        SPDLOG_ERROR("sd_bus_attach_event {} ({})", r, strerror(-r));
-        sd_event_unref(event);
-        event = nullptr;
-        set_dead();
-        return;
-    }
-
-    if (work_eventfd < 0) {
-        SPDLOG_ERROR("eventfd(work) failed ({})", strerror(errno));
-        set_dead();
-        return;
-    }
-
-    stop_src = nullptr;
-    auto* stop_weak = new std::weak_ptr<Client>(shared);
-    r = sd_event_add_io(event, &stop_src, stop_eventfd, EPOLLIN, &Client::on_stop_event, stop_weak);
-    if (r < 0) {
-        SPDLOG_ERROR("sd_event_add_io(stop_eventfd) {} ({})", r, strerror(-r));
-        sd_event_unref(event);
-        delete stop_weak;
-        event = nullptr;
-        set_dead();
-        return;
-    } else {
-        sd_event_source_set_destroy_callback(stop_src, [](void* p) {
-            delete static_cast<std::weak_ptr<Client>*>(p);
-        });
-    }
-
-    work_src = nullptr;
-    auto* work_weak = new std::weak_ptr<Client>(shared);
-    r = sd_event_add_io(event, &work_src, work_eventfd, EPOLLIN, &Client::on_work_event, work_weak);
-    if (r < 0) {
-        sd_event_unref(event);
-        event = nullptr;
-        delete work_weak;
-        SPDLOG_ERROR("sd_event_add_io(work_eventfd) {} ({})", r, strerror(-r));
-        set_dead();
-        return;
-    } else {
-        sd_event_source_set_destroy_callback(work_src, [](void* p) {
-            delete static_cast<std::weak_ptr<Client>*>(p);
-        });
-    }
-
     thread = std::thread([this] { dbus_thread(); });
-}
-
-int Client::on_stop_event(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
-    (void)revents;
-    (void)userdata;
-
-    uint64_t v = 0;
-    for (;;) {
-        ssize_t n = read(fd, &v, sizeof(v));
-        if (n > 0) {
-            break;
-        }
-        if (n == -1 && errno == EINTR) {
-            continue;
-        }
-        break;
-    }
-
-    sd_event *e = sd_event_source_get_event(s);
-    sd_event_exit(e, 0);
-    return 0;
 }
 
 int Client::on_bus_disconnected(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
@@ -165,9 +137,27 @@ int Client::on_bus_disconnected(sd_bus_message *m, void *userdata, sd_bus_error 
 void Client::dbus_thread() {
     pthread_setname_np(pthread_self(), ("c_dbus " + std::to_string(pid)).substr(0, 15).c_str());
 
-    int r = sd_event_loop(event);
-    if (r < 0 && !stop.load())
-        SPDLOG_ERROR("sd_event_loop {} ({})", r, strerror(-r));
+    while (!stop.load() && active.load()) {
+        int r;
+        do {
+            r = sd_bus_process(bus, nullptr);
+        } while (r > 0 && !stop.load() && active.load());
+        if (r < 0) {
+            SPDLOG_DEBUG("client bus processing failed: {} ({})", r, strerror(-r));
+            break;
+        }
+        if (stop.load() || !active.load())
+            break;
+        process_work();
+        if (stop.load() || !active.load())
+            break;
+        r = work_signal.wait(bus, 10000);
+        if (r < 0 && r != -EINTR) {
+            SPDLOG_DEBUG("client bus wait failed: {} ({})", r, strerror(-r));
+            break;
+        }
+    }
+    set_dead();
 
     SPDLOG_DEBUG("dbus thread exited");
 }
@@ -217,45 +207,59 @@ int Client::on_connect(sd_bus_message* m, void* userdata, sd_bus_error* ret_erro
 
     const char* engine = "";
     const char* vulkan_driver = "";
-    const char* gpu_name = "";
     const char* wayland_display = "";
     int64_t render_minor = -1;
     int buffer_size = 0;
     int32_t raw_api = 0;
     int gamescope_session = 0;
     int wayland_surface = 0;
-    r = sd_bus_message_read(m, "sxiisssbb", &engine, &render_minor, &buffer_size, &raw_api,
-                            &vulkan_driver, &gpu_name, &wayland_display, &gamescope_session, &wayland_surface);
+    r = sd_bus_message_read(m, "sxiissbb", &engine, &render_minor, &buffer_size, &raw_api,
+                            &vulkan_driver, &wayland_display, &gamescope_session, &wayland_surface);
     if (r < 0) {
-        SPDLOG_ERROR("on_connect read(sxiisssbb) {} ({})", r, strerror(-r));
+        SPDLOG_ERROR("on_connect read(sxiissbb) {} ({})", r, strerror(-r));
         self->set_dead();
         return false;
     }
     self->pEngineName = engine;
     self->vulkanDriver = vulkan_driver;
-    self->gpuName = gpu_name;
-    self->wayland_display = wayland_display;
-    self->output_mode = gamescope_session ? OutputMode::Layer : configured_output_mode(self->server);
-    if (self->output_mode == OutputMode::Layer) {
-        if (self->wayland_display.empty()) {
-            SPDLOG_DEBUG("wayland output requested but client {} has no WAYLAND_DISPLAY", self->pid);
-            self->output_mode = OutputMode::App;
-        } else if (!(self->wayland = self->ensure_wayland())) {
-            SPDLOG_DEBUG("wayland output unavailable display={}, falling back to app output", self->wayland_display);
-            self->output_mode = OutputMode::App;
+    self->update_active_gpu(render_minor);
+    self->wayland_display = resolve_wayland_display(self->pid, wayland_display);
+    const auto client_wayland_display = self->wayland_display;
+    if (gamescope_session) {
+        self->output_mode = OutputMode::Layer;
+    } else {
+        const char* server_display = std::getenv("WAYLAND_DISPLAY");
+        self->wayland_display = server_display ? server_display : "";
+        self->output_mode = configured_output_mode(self->server);
+        if (self->output_mode == OutputMode::App && !wayland_surface) {
+            SPDLOG_DEBUG("client {} has no native Wayland surface, trying layer output", self->pid);
+            self->output_mode = OutputMode::Layer;
         }
     }
+    if (self->output_mode == OutputMode::Layer && !self->ensure_wayland()) {
+        if (gamescope_session) {
+            SPDLOG_ERROR("No usable Wayland output for client {}", self->pid);
+            self->set_dead();
+            return 0;
+        }
+        self->output_mode = wayland_surface ? OutputMode::App : OutputMode::Inject;
+        SPDLOG_DEBUG("server Wayland output unavailable, falling back to {} output",
+                     wayland_surface ? "app" : "inject");
+    }
+    if (self->output_mode == OutputMode::App)
+        self->wayland_display = client_wayland_display;
 
     SPDLOG_DEBUG("client {} output mode={} wayland_display={} gamescope_session={}",
                  self->pid,
-                 self->output_mode == OutputMode::Layer ? "layer" : "app",
+                 self->output_mode == OutputMode::Layer ? "layer" :
+                 self->output_mode == OutputMode::Inject ? "inject" : "app",
                  self->wayland_display, gamescope_session != 0);
 
     if (self->server && self->server->metrics)
         self->server->metrics->add_client_pid(self->pid);
     if (self->output_mode == OutputMode::Layer)
         render_minor = self->wayland->render_minor;
-    else if (wayland_surface) {
+    else if (self->output_mode == OutputMode::App && wayland_surface) {
         auto renderer = Wayland::render_device(self->wayland_display);
         if (renderer < 0) {
             SPDLOG_DEBUG("wayland: device feedback unavailable display={}, using application renderer",
@@ -265,7 +269,10 @@ int Client::on_connect(sd_bus_message* m, void* userdata, sd_bus_error* ret_erro
             SPDLOG_DEBUG("wayland: feedback render minor={} display={}", renderer, self->wayland_display);
         }
     }
-    self->renderer = std::make_unique<Renderer>(self->server, self.get(), render_minor, buffer_size);
+    const bool allow_opaque = static_cast<Backend>(raw_api) == Backend::GLX &&
+                              self->output_mode == OutputMode::Inject;
+    self->renderer = std::make_unique<Renderer>(self->server, self.get(), render_minor,
+                                                buffer_size, allow_opaque);
 
     self->send_config();
 
@@ -296,14 +303,14 @@ int Client::resolution(sd_bus_message* m, void* userdata, sd_bus_error*) {
 }
 
 void Client::send_dmabuf(const std::vector<BufferSet>& buffers, uint32_t width, uint32_t height,
-                         ExportMethod method)
+                         ExportMethod method, uint64_t generation, int64_t render_minor)
 {
     if (output_mode == OutputMode::Layer) {
         send_dmabuf_wayland(buffers, width, height, method);
         return;
     }
 
-    send_dmabuf_ipc(buffers, width, height, method);
+    send_dmabuf_ipc(buffers, width, height, method, generation, render_minor);
 }
 
 void Client::send_dmabuf_wayland(const std::vector<BufferSet>& buffers, uint32_t width, uint32_t height,
@@ -323,7 +330,7 @@ void Client::send_dmabuf_wayland(const std::vector<BufferSet>& buffers, uint32_t
 }
 
 void Client::send_dmabuf_ipc(const std::vector<BufferSet>& buffers, uint32_t width, uint32_t height,
-                             ExportMethod method)
+                             ExportMethod method, uint64_t generation, int64_t render_minor)
 {
     if (buffers.empty()) {
         SPDLOG_ERROR("renderer: failed to export buffers, no buffers available");
@@ -365,8 +372,8 @@ void Client::send_dmabuf_ipc(const std::vector<BufferSet>& buffers, uint32_t wid
     if (!self)
         return;
 
-    post([self, modifier, offset, stride, fourcc, plane_size, opaque_size,
-          opaque_offset, resolution, fds = std::move(fds)]() {
+    post([self, generation, render_minor, modifier, offset, stride, fourcc, plane_size,
+          opaque_size, opaque_offset, resolution, fds = std::move(fds)]() {
         SPDLOG_DEBUG("sending dmabuf");
         sd_bus_message* msg = nullptr;
         int ret = sd_bus_message_new_signal(self->bus, &msg, kObjPath, kIface, "dmabuf");
@@ -378,7 +385,9 @@ void Client::send_dmabuf_ipc(const std::vector<BufferSet>& buffers, uint32_t wid
 
         ret = sd_bus_message_append(
             msg,
-            "tuuutttuu",
+            "txtuuutttuu",
+            generation,
+            render_minor,
             modifier,
             offset,
             stride,
@@ -467,7 +476,9 @@ void Client::send_config() {
             return r;
         }
 
-        r = sd_bus_message_append(msg, "d", fps_limit);
+        r = sd_bus_message_append(msg, "dbb", fps_limit,
+                                  static_cast<int>(self->output_mode == OutputMode::Layer),
+                                  static_cast<int>(self->output_mode == OutputMode::Inject));
         SPDLOG_DEBUG("sent fps_limit: {}", fps_limit);
 
         if (r < 0) {
@@ -495,9 +506,13 @@ int Client::frame_samples(sd_bus_message* m, void* userdata, sd_bus_error* ret_e
         return 0;
 
     int x11_focused = 0;
-    int r = sd_bus_message_read(m, "b", &x11_focused);
-    if (r <= 0) {
-        SPDLOG_ERROR("frame_samples: missing X11 focus ({})", r);
+    int32_t hdr_status = -1;
+    int32_t anti_lag_status = -1;
+    int64_t render_minor = -1;
+    int r = sd_bus_message_read(m, "biix", &x11_focused, &hdr_status, &anti_lag_status, &render_minor);
+    if (r <= 0 || hdr_status < -1 || hdr_status > 1 || anti_lag_status < -1 || anti_lag_status > 1 ||
+        render_minor < -1) {
+        SPDLOG_ERROR("frame_samples: invalid client state ({})", r);
         return r < 0 ? r : -EINVAL;
     }
     std::vector<std::string> focused_seats;
@@ -535,6 +550,8 @@ int Client::frame_samples(sd_bus_message* m, void* userdata, sd_bus_error* ret_e
     std::lock_guard client_lock(self->m);
     self->focused_seats = std::move(focused_seats);
     self->x11_focused = x11_focused;
+    self->hdr = HDR{static_cast<HDR::State>(hdr_status)};
+    self->anti_lag_status = anti_lag_status;
     for (;;) {
         uint8_t type_raw = 0;
         uint64_t seq = 0, t_ns = 0;
@@ -553,6 +570,9 @@ int Client::frame_samples(sd_bus_message* m, void* userdata, sd_bus_error* ret_e
     }
 
     r = sd_bus_message_exit_container(m);
+    if (r < 0)
+        return r;
+    self->update_active_gpu(render_minor);
     return sd_bus_reply_method_return(m, "");
 }
 
@@ -560,31 +580,13 @@ void Client::set_dead() {
     active.store(false);
 }
 
-int Client::on_work_event(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
-    auto* w = static_cast<std::weak_ptr<Client>*>(userdata);
-    auto self = w->lock();
-    if (!self)
-        return 0;
-    if (!self->active.load())
-        return 0;
-
-    uint64_t v = 0;
-    while (read(fd, &v, sizeof(v)) == sizeof(v)) {}
-
-    for (;;) {
-        std::packaged_task<void()> task;
-        {
-            std::lock_guard<std::mutex> lock(self->work_mtx);
-            if (self->work_q.empty())
-                return 0;
-
-            task = std::move(self->work_q.front());
-            self->work_q.pop();
-        }
+void Client::process_work() {
+    auto work = take(work_q, work_mtx);
+    while (!work.empty() && active.load() && !stop.load()) {
+        auto task = std::move(work.front());
+        work.pop();
         task();
     }
-
-    return 0;
 }
 
 Client::~Client() {
@@ -595,31 +597,12 @@ Client::~Client() {
     sd_bus_slot_unref(frame_slot);
     sd_bus_slot_unref(import_failed_slot);
 
-    sd_event_source_disable_unref(stop_src);
-    stop_src = nullptr;
-
-    sd_event_source_disable_unref(work_src);
-    work_src = nullptr;
-
-    sd_bus_detach_event(bus);
-
-    sd_event_unref(event);
-    event = nullptr;
-
     if (bus) {
         sd_bus_unref(bus);
         bus = nullptr;
     }
 
-    if (work_eventfd >= 0) {
-        close(work_eventfd);
-        work_eventfd = -1;
-    }
 
-    if (stop_eventfd >= 0) {
-        close(stop_eventfd);
-        stop_eventfd = -1;
-    }
 }
 
 void Client::stop_and_join() {
@@ -627,18 +610,6 @@ void Client::stop_and_join() {
         std::lock_guard lock(m);
         stop.store(true, std::memory_order_release);
     }
-    uint64_t one = 1;
-    for (;;) {
-        ssize_t n = write(stop_eventfd, &one, sizeof(one));
-        if (n == (ssize_t)sizeof(one)) {
-            break;
-        }
-        if (n < 0 && errno == EINTR) {
-            continue;
-        }
-        break;
-    }
-
     if (thread.joinable()) {
         thread.join();
     }
@@ -682,7 +653,7 @@ int Client::spdlog_msg(sd_bus_message* m, void* userdata, sd_bus_error*) {
                     " " +
                     "\x1b[38;2;46;151;98m" + std::string("CLIENT") + "\x1b[0m";
         self->logger = std::make_shared<spdlog::logger>(name, sink);
-        self->logger->set_level(spdlog::level::debug);
+        self->logger->set_level(spdlog::get_level());
         self->logger->set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%n] [%^%l%$] [%s:%#] %v");
     }
 
@@ -714,9 +685,9 @@ void Client::frame_ready(int idx, unique_fd fd, std::shared_ptr<Renderer::Resour
         return;
     }
 
-    post([self, idx, fd = std::move(fd)]() {
-        int r = sd_bus_emit_signal(self->bus, kObjPath, kIface, "frame_ready", "uh",
-                                   static_cast<uint32_t>(idx), fd.get());
+    post([self, idx, resources = std::move(resources), fd = std::move(fd)]() {
+        int r = sd_bus_emit_signal(self->bus, kObjPath, kIface, "frame_ready", "uht",
+                                   static_cast<uint32_t>(idx), fd.get(), resources->generation);
         if (r < 0) {
             SPDLOG_ERROR("sd_bus_emit_signal {} ({})", r, strerror(-r));
             return r;
@@ -748,15 +719,22 @@ int Client::on_frame(sd_bus_message* m, void* userdata, sd_bus_error*) {
         return 0;
 
     uint32_t idx = 0;
-    int fd;
-    int r = sd_bus_message_read(m, "uh", &idx, &fd);
-    if (r < 0) {
+    int fd = -1;
+    uint64_t generation = 0;
+    int r = sd_bus_message_read(m, "uht", &idx, &fd, &generation);
+    if (r <= 0) {
         SPDLOG_ERROR("sd_bus_call_method {} ({})", r, strerror(-r));
         return r;
     }
 
-    if (self->renderer)
-        self->renderer->frame_ready(static_cast<int>(idx), unique_fd::dup(fd));
+    if (self->renderer) {
+        auto resources = self->renderer->get_resources();
+        if (!resources || resources->generation != generation) {
+            SPDLOG_DEBUG("Ignoring released buffer from old pool: generation={} idx={}", generation, idx);
+            return 0;
+        }
+        self->renderer->frame_ready(static_cast<int>(idx), unique_fd::dup(fd), std::move(resources));
+    }
     return 0;
 }
 

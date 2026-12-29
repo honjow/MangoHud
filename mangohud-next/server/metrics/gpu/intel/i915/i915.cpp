@@ -154,6 +154,8 @@ void Intel_i915::find_gt_dir() {
             break;
         }
     }
+    if (ec)
+        SPDLOG_DEBUG("Failed to iterate {}: {}", fs::path(device).string(), ec.message());
 
     if (gt_dir.empty()) {
         SPDLOG_WARN("failed to find gt dir. gpu clock and throttling status will not work");
@@ -189,10 +191,11 @@ void Intel_i915::load_throttle_reasons(
     std::string throttle_folder, std::vector<std::string> throttle_reasons,
     std::vector<std::ifstream>& ifs_throttle_reason
 ) {
+    std::error_code ec;
     for (const auto& throttle_reason : throttle_reasons) {
         std::string throttle_path = throttle_folder + throttle_reason;
 
-        if (!fs::exists(throttle_path)) {
+        if (!fs::exists(throttle_path, ec)) {
             SPDLOG_WARN(
                 "Throttle file {} not found",
                 throttle_path

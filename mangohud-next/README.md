@@ -20,6 +20,16 @@ Runtime metric snapshots can be requested from the server as JSON:
 
 - `mangohud-next get_system` returns the current server-side system metrics, including GPU polling state when GPU metrics are present.
 - `mangohud-next get_clients` returns the current connected client metrics and process ids.
+- `mangohud-next get_metrics` lists system and client metric keys without waiting for a client or a hardware sample. The catalog
+  uses `GPU` and `CPU_CORE` for indexed groups and `GLOBAL` for unqualified
+  keys. Values are null. Each entry reports its value type (`int`, `uint64`,
+  `float`, `float[]`, or `string`) and its unit when fixed.
+
+Control HUD visibility:
+
+- `mangohud-next hide_hud` hides the HUD.
+- `mangohud-next show_hud` shows the HUD.
+- `mangohud-next toggle_hud` toggles visibility and returns `b true` when hidden or `b false` when visible.
 
 ## Configuration
 

@@ -11,6 +11,7 @@
 #include <map>
 #include <optional>
 #include <vulkan/vulkan_core.h>
+#include "../mangohud-next/render/colors.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -58,6 +59,7 @@ struct Tracepoint;
    OVERLAY_PARAM_BOOL(procmem)                       \
    OVERLAY_PARAM_BOOL(procmem_shared)                \
    OVERLAY_PARAM_BOOL(procmem_virt)                  \
+   OVERLAY_PARAM_BOOL(cgroup_mem)                    \
    OVERLAY_PARAM_BOOL(time)                          \
    OVERLAY_PARAM_BOOL(full)                          \
    OVERLAY_PARAM_BOOL(read_cfg)                      \
@@ -80,6 +82,7 @@ struct Tracepoint;
    OVERLAY_PARAM_BOOL(graphs)                        \
    OVERLAY_PARAM_BOOL(legacy_layout)                 \
    OVERLAY_PARAM_BOOL(cpu_mhz)                       \
+   OVERLAY_PARAM_BOOL(cpu_max_core_load)             \
    OVERLAY_PARAM_BOOL(frametime)                     \
    OVERLAY_PARAM_BOOL(frame_count)                   \
    OVERLAY_PARAM_BOOL(resolution)                    \
@@ -145,6 +148,7 @@ struct Tracepoint;
    OVERLAY_PARAM_CUSTOM(font_size)                   \
    OVERLAY_PARAM_CUSTOM(font_size_text)              \
    OVERLAY_PARAM_CUSTOM(font_size_secondary)         \
+   OVERLAY_PARAM_CUSTOM(font_size_small)             \
    OVERLAY_PARAM_CUSTOM(font_scale)                  \
    OVERLAY_PARAM_CUSTOM(font_scale_media_player)     \
    OVERLAY_PARAM_CUSTOM(position)                    \
@@ -276,16 +280,6 @@ enum overlay_param_enabled {
    OVERLAY_PARAM_ENABLED_MAX
 };
 
-/* avoid importing vulkan headers
- * also combine colorspaces that use the same transfer function
- */
-enum overlay_transfer_function {
-   NONE = 0,
-   SRGB = (1 << 0),
-   PQ = (1 << 1), /* HDR10 ST2084 */
-   HLG = (1 << 2) /* HDR10 */
-};
-
 struct overlay_params {
    bool enabled[OVERLAY_PARAM_ENABLED_MAX];
    enum overlay_param_position position;
@@ -323,7 +317,7 @@ struct overlay_params {
    unsigned table_columns;
    bool no_small_font;
    float font_size, font_scale;
-   float font_size_text, font_size_secondary;
+   float font_size_text, font_size_secondary, font_size_small;
    float font_scale_media_player;
    float background_alpha, alpha;
    float cellpadding_y;
@@ -366,7 +360,6 @@ struct overlay_params {
    std::vector<std::string> fps_metrics;
    std::vector<std::string> network;
    std::vector<unsigned> gpu_list;
-   int transfer_function;
 
    struct fex_stats_options {
       bool enabled {false};

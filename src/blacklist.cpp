@@ -25,14 +25,18 @@ static  std::vector<std::string> blacklist {
     "Amazon Games UI.exe",
     "Battle.net.exe",
     "BethesdaNetLauncher.exe",
+    "Casper_Launcher.exe",
     "CypressLauncher.exe",
     "EADesktop.exe",
+    "EACefSubProcess.exe",
     "EALauncher.exe",
+    "EALaunchHelper.exe",
     "EpicGamesLauncher.exe",
     "EpicWebHelper.exe",
     "explorer.exe",
     "ffxivlauncher.exe",
     "ffxivlauncher64.exe",
+    "FrostyModManager.exe",
     "GalaxyClient.exe",
     "gamescope",
     "GardenGate_Launcher.exe",
@@ -43,6 +47,7 @@ static  std::vector<std::string> blacklist {
     "iexplore.exe",
     "InsurgencyEAC.exe",
     "KanvasLauncher.exe",
+    "LanSlayer_Launcher.exe",
     "Launcher", //Paradox Interactive Launcher
     "LeagueClient.exe",
     "LeagueClientUxRender.exe",
@@ -83,7 +88,7 @@ static bool check_blacklisted() {
     static bool printed = false;
     if(blacklisted && !printed) {
         printed = true;
-        SPDLOG_INFO("process '{}' is blacklisted in MangoHud", proc_name);
+        SPDLOG_DEBUG("process '{}' is blacklisted in MangoHud", proc_name);
     }
 
     return blacklisted;

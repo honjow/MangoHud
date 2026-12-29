@@ -1,5 +1,5 @@
 #pragma once
-#include <systemd/sd-bus.h>
+#include <sd-bus.h>
 #include <cstdint>
 #include <vector>
 #include <drm/drm_fourcc.h>
@@ -28,7 +28,8 @@ public:
     IPCServer(MangoHudServer *server_);
 
     void start();
-    bool stopped() const { return stop.load(); }
+    bool should_stop(bool stop_on_idle);
+    void record_server_request();
     void prune_clients();
     std::shared_ptr<Client> focused_client(std::string_view display);
     ~IPCServer();
@@ -39,6 +40,8 @@ private:
     sd_id128_t server_id;
     std::thread thread;
     std::atomic<bool> stop {false};
+    int64_t server_request_time = 0;
+    int64_t idle_since = 0;
     std::mutex q_mtx;
     std::deque<sd_bus_message*> msgs;
     std::deque<std::pair<std::string, int>> fences;
@@ -50,8 +53,12 @@ private:
     void socket_thread();
     int make_socket(const std::string &path);
     void dbus_thread();
-    static int on_is_blacklisted(sd_bus_message* m, void* userdata, sd_bus_error* ret_error);
+    static int on_preflight(sd_bus_message* m, void* userdata, sd_bus_error* ret_error);
     static int on_request_fd(sd_bus_message *m, void *userdata, sd_bus_error*);
     static int on_get_clients(sd_bus_message *m, void *userdata, sd_bus_error*);
+    static int on_get_metrics(sd_bus_message *m, void *userdata, sd_bus_error*);
     static int on_get_system(sd_bus_message *m, void *userdata, sd_bus_error*);
+    static int on_set_option(sd_bus_message *m, void *userdata, sd_bus_error*);
+    static int on_hide_hud(sd_bus_message *m, void *userdata, sd_bus_error*);
+    static int on_toggle_hud(sd_bus_message *m, void *userdata, sd_bus_error*);
 };

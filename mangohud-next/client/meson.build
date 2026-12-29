@@ -9,17 +9,20 @@ overlay_spv = []
 foreach s : ['overlay.frag', 'overlay.vert']
   overlay_spv += custom_target(
     s + '.spv.h', input : s, output : s + '.spv.h',
+    depend_files : files('colors.glsl'),
     command : [glslang, '-V', '-x', '-o', '@OUTPUT@', '@INPUT@'])
 endforeach
 
 vulkan_layer = shared_library(
     'MangoHud-next',
     files('layer.cpp',
+          'presentation_timing.cpp',
           'vulkan.cpp',
           'wayland.cpp',
           'x11.cpp',
           'gl.cpp',
           'gl_hooks.cpp',
+          'dlsym.c',
           'real_dlsym.c',
           'elfhacks.c'),
     wayland_ctx_sources,
@@ -39,6 +42,7 @@ vulkan_layer = shared_library(
                    dependency('gl'),
                    vkbootstrap_dep,
                    dep_vulkan_utility_libraries],
+    gnu_symbol_visibility: 'hidden',
     cpp_args: vulkan_wsi_args + ['-DVK_USE_PLATFORM_XCB_KHR'],
     include_directories: inc_common,
     install: true,

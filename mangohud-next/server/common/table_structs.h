@@ -1,4 +1,6 @@
 #pragma once
+
+#include <bitset>
 #include <stdint.h>
 #include <string>
 #include <variant>
@@ -28,11 +30,27 @@ enum class CellAlign {
     Right,
 };
 
+enum BorderEdge { BorderLeft, BorderRight, BorderTop, BorderBottom, BorderCount };
+
 struct CellStyle {
+    float padding = -1.0f;
+    bool separator = false;
+    std::bitset<BorderCount> border;
+    std::string border_color = "FFFFFF";
+    ImVec4 border_vec = {1.0f, 1.0f, 1.0f, 1.0f};
+    float border_thickness = 1.0f;
+    std::string separator_text;
+    std::string separator_color = "FFFFFF";
+    ImVec4 separator_vec = {1.0f, 1.0f, 1.0f, 1.0f};
+    float separator_thickness = 1.0f;
+    std::string background_color;
+    ImVec4 background_vec = {0.0f, 0.0f, 0.0f, 0.0f};
     float font_size = 0.0f;
     float font_scale = 1.0f;
     int colspan = 1;
     int truncate = 0;
+    int value_reserve = 4;
+    bool value_reserve_override = false;
     CellAlign align = CellAlign::Default;
 };
 
@@ -50,7 +68,15 @@ struct ValueCell {
     std::string unit;
     bool unit_override = false;
     std::string color;
-    int precision = 0;
+    int precision = 1;
+    CellStyle style;
+};
+
+struct FormatCell {
+    std::string format;
+    std::string unit;
+    std::vector<MetricRef> values;
+    std::string color;
     CellStyle style;
 };
 
@@ -93,13 +119,6 @@ struct ExecCell {
     CellStyle style;
 };
 
-struct SeparatorCell {
-    std::string color;
-    ImVec4 vec;
-    float thickness = 1.0f;
-    CellStyle style;
-};
-
 struct hudTable;
 
 struct TableCell {
@@ -107,26 +126,29 @@ struct TableCell {
     CellStyle style;
 };
 
-using Cell = std::variant<TextCell, ValueCell, GraphCell, ProgressCell, ExecCell, SeparatorCell, TableCell>;
+using Cell = std::variant<TextCell, ValueCell, FormatCell, GraphCell, ProgressCell, ExecCell, TableCell>;
 using MaybeCell = std::optional<Cell>;
 
 struct hudTable {
+    std::string font;
+    float padding = 0.0f;
     int cols = 0;
     int font_size = 24;
     float col_gap = 8.0f;
     float row_gap = -2.0f;
     bool debug_cell_boxes = false;
+    bool trim_background = false;
     std::vector<std::vector<MaybeCell>> rows;
 };
 
 struct HudWindow {
     bool background = true;
-    float padding = 8.0f;
     ImVec2 position = {10.0f, 10.0f};
     hudTable table;
 };
 
 struct HudConfig {
+    std::string font = "default";
     std::vector<HudWindow> windows;
 
     HudConfig() {

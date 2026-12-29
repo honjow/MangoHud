@@ -1,13 +1,17 @@
 #pragma once
+#include "work_signal.h"
+#include <array>
 #include <deque>
 #include "imgui.h"
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <string>
 #include <utility>
 #include <vector>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <future>
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/base_sink.h>
@@ -20,6 +24,8 @@ class spdlogSink;
 class Layer;
 
 struct Fdinfo {
+    uint64_t generation = 0;
+    int64_t render_minor = -1;
     uint64_t modifier = 0;
     uint32_t dmabuf_offset = 0;
     uint32_t stride = 0;
@@ -43,17 +49,26 @@ public:
     std::atomic<bool> connected{false};
     std::mutex m;
     Fdinfo fdinfo;
-    float fps_limit = 0;
-    int64_t renderMinor = -1;
-    std::string pEngineName;
-    std::string vulkanDriver;
-    std::string gpuName;
+    std::atomic<float> fps_limit{0};
+    std::atomic<uint32_t> refresh_ns{7'000'000};
+    std::atomic<int64_t> render_minor{-1};
+    std::atomic<HDR::State> hdr_status{HDR::State::Unknown};
+    struct ClientInfo {
+        std::string engineName;
+        std::string vulkanDriver;
+    };
+
+    void set_client_info(ClientInfo info);
+    ClientInfo get_client_info() const;
+
     std::string waylandDisplay;
+    bool inject_output() const { return inject_output_.load(std::memory_order_acquire); }
+    bool layer_output() const { return layer_output_.load(std::memory_order_acquire); }
     bool gamescopeSession = false;
     bool waylandSurface = false;
     int buffer_size = 0;
 
-    IPCClient(Layer* layer_ = nullptr, Backend api_ = Backend::NONE);
+    explicit IPCClient(Backend api_ = Backend::NONE);
 
     void start(int image_count);
 
@@ -61,54 +76,69 @@ public:
     void stop();
 
     void add_to_queue(uint64_t now) {
-        {
-            static uint64_t frame_seq = 0;
-            std::unique_lock lock(samples_mtx);
-            samples.push_back({SampleType::Frame, frame_seq, now});
-            frame_seq++;
-        }
+        static std::atomic<uint64_t> seq{0};
+        add_to_queue(SampleType::Frame, seq.fetch_add(1, std::memory_order_relaxed), now);
     }
 
     void add_to_queue(SampleType type, uint64_t seq, uint64_t now) {
+        if (is_incompatible())
+            return;
         {
-            std::unique_lock lock(samples_mtx);
-            samples.push_back({type, seq, now});
+            std::shared_lock lock(samples_mtx);
+            auto idx = samples_count.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= static_cast<int>(samples_active->size())) {
+                samples_count.fetch_sub(1, std::memory_order_relaxed);
+                samples_dropped.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            samples_active->at(idx) = {type, seq, now};
         }
     }
 
     std::atomic<bool> x11_focused{false};
+    std::atomic<int32_t> anti_lag_status{-1};
 
     bool set_focused_seats(std::vector<std::string> seats) {
-        auto current = focused_seats.load();
-        if (current && *current == seats)
+        std::lock_guard lock(focused_seats_mtx);
+        if (focused_seats == seats)
             return false;
 
-        focused_seats.store(std::make_shared<const std::vector<std::string>>(std::move(seats)));
+        focused_seats = std::move(seats);
         return true;
     }
 
-    int push_queue();
-    static bool is_blacklisted();
+    static bool should_disable();
+    static bool is_incompatible() { return incompatible.load(); }
     bool on_connect();
     void send_resolution(uint32_t width, uint32_t height);
     void send_spdlog(const int level, const char* file, const int line, const std::string& text);
     void send_import_failed();
     void send_semaphores(std::vector<int> sema);
     static unique_fd export_dmabuf_sync_file(int dmabuf_fd, bool write = false);
-    void frame_ready(int idx, unique_fd fd);
+    void frame_ready(int idx, unique_fd fd, uint64_t generation);
     void clear_frames() {
         std::lock_guard lock(sync_mtx);
         frame_queue.clear();
+        last_hud_frame = {};
     }
 
-    int next_frame() {
+    int next_frame(uint64_t generation) {
         std::lock_guard lock(sync_mtx);
+        if (generation != import_generation.load(std::memory_order_acquire))
+            return -1;
+        while (!frame_queue.empty() && frame_queue.front().generation != generation)
+            frame_queue.pop_front();
         if (frame_queue.empty())
             return -1;
 
         if (sync_fd_signaled(frame_queue.front().fd.get())) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_hud_frame <
+                std::chrono::nanoseconds(refresh_ns.load(std::memory_order_relaxed)))
+                return -1;
             int idx = frame_queue.front().idx;
             frame_queue.pop_front();
+            last_hud_frame = now;
             return idx;
         }
 
@@ -120,18 +150,28 @@ public:
     }
 
 private:
-    Layer* layer;
+    mutable std::mutex client_info_mtx;
+    ClientInfo client_info;
+    std::atomic<bool> layer_output_{true};
+    std::atomic<bool> inject_output_{false};
     Backend api = Backend::NONE;
 
+    inline static std::atomic<bool> incompatible{false};
     std::atomic<bool> quit{false};
+    std::atomic<bool> started{false};
+    std::mutex thread_mtx;
     std::thread thread;
-    std::deque<Sample> samples;
-    std::mutex samples_mtx;
-    std::atomic<std::shared_ptr<const std::vector<std::string>>> focused_seats{
-        std::make_shared<const std::vector<std::string>>()};
+    using SampleBuffer = std::array<Sample, 10'000>;
+    SampleBuffer samples[2];
+    SampleBuffer* samples_active = &samples[0];
+    SampleBuffer* samples_pending = &samples[1];
+    std::atomic<int> samples_count{0};
+    std::atomic<uint64_t> samples_dropped{0};
+    std::shared_mutex samples_mtx;
+    std::mutex focused_seats_mtx;
+    std::vector<std::string> focused_seats;
     std::mutex sync_mtx;
-    std::atomic<bool> stop_wait {false};
-    std::thread wait_thread;
+    std::chrono::steady_clock::time_point last_hud_frame{};
 
     std::mutex bus_mtx;
     sd_bus* bus = nullptr;
@@ -141,15 +181,13 @@ private:
     sd_bus_slot* frame_slot = nullptr;
     sd_bus_slot* incompatible_slot = nullptr;
     sd_bus_slot* disconnected_slot = nullptr;
-    int wake_fd = -1;
     int socket_fd = -1;
     std::shared_ptr<spdlog::logger> logger;
     std::deque<ready_frame> frame_queue;
-    int work_eventfd = -1;
+    WorkSignal work_signal;
     std::mutex work_mtx;
     std::queue<std::packaged_task<void()>> work_q;
-    sd_event* event = nullptr;
-    sd_event_source* work_src = nullptr;
+    bool bus_failed = false;
     uint32_t resolution_width = 0;
     uint32_t resolution_height = 0;
     uint32_t sent_resolution_width = 0;
@@ -165,21 +203,19 @@ private:
     bool connect_bus();
     void disconnect_bus();
     void run_bus();
+    // Posted IPC work drains one buffer while producers fill the other.
+    int push_queue();
     bool send_resolution_signal(uint32_t width, uint32_t height);
     int request_fd_from_server();
-    static int on_work_event(sd_event_source *s, int fd, uint32_t revents, void *userdata);
+    void process_work();
     template <class F>
     void post(F&& fn) {
         {
             std::lock_guard<std::mutex> lock(work_mtx);
             work_q.emplace(std::forward<F>(fn));
         }
-
-        uint64_t one = 1;
-        ssize_t n = write(work_eventfd, &one, sizeof(one));
-        (void)n;
+        work_signal.notify();
     }
-    void sync_wait();
 };
 
 class spdlogSink final : public spdlog::sinks::base_sink<std::mutex>  {

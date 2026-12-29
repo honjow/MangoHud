@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include "../ipc/ipc.h"
@@ -19,21 +20,27 @@ public:
     std::shared_ptr<Config> config;
     std::unique_ptr<Metrics> metrics;
 
-    MangoHudServer() {
+    explicit MangoHudServer(CPU& cpu, bool stop_on_idle = false) {
         auto name = std::string("\x1b[38;2;173;100;193m") + "MANGOHUD" + "\x1b[0m" +
                     " " +
                     "\x1b[38;2;46;151;203m" + std::string("SERVER") + "\x1b[0m";
         logger = spdlog::stderr_color_mt(name);
         spdlog::set_default_logger(logger);
-        // TODO Don't force debug
+#ifdef DEBUG
         spdlog::set_level(spdlog::level::debug);
+#else
+        spdlog::set_level(spdlog::level::info);
+#endif
         spdlog::cfg::load_env_levels();
+        if (const char* level = std::getenv("MANGOHUD_LOG_LEVEL"))
+            spdlog::cfg::helpers::load_levels(level);
+        Metrics::metric_catalog();
         config  = std::make_shared<Config>();
         config->maybe_reload_config();
         ipc     = std::make_unique<IPCServer>(this);
-        metrics = std::make_unique<Metrics>(*ipc, config);
+        metrics = std::make_unique<Metrics>(*ipc, config, cpu);
         ipc->start();
-        loop();
+        loop(stop_on_idle);
     }
 
     std::shared_ptr<VkCtx> vk(int64_t renderer = -1);
@@ -41,6 +48,7 @@ public:
     std::vector<std::shared_ptr<GPU>> available_gpus() const;
     std::shared_ptr<Wayland> wayland(std::string_view display);
     std::vector<std::shared_ptr<Client>> clients_for_wayland(std::string_view display);
+    void update_visibility();
 
     ~MangoHudServer() {
         std::vector<std::shared_ptr<Client>> clients;
@@ -63,5 +71,5 @@ private:
     std::unordered_map<int64_t, std::weak_ptr<VkCtx>> vk_ctx;
     std::mutex vk_ctx_m;
 
-    void loop();
+    void loop(bool stop_on_idle);
 };

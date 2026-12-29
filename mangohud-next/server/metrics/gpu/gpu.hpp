@@ -33,6 +33,7 @@ public:
     const uint16_t vendor_id;
     const uint16_t device_id;
     const int render_minor;
+    std::string name;
     std::mutex system_metrics_mutex, process_metrics_mutex;
 
     // whether gpu is main one
@@ -42,9 +43,8 @@ public:
     GPU(const std::string& drm_node, const std::string& pci_dev,
         uint16_t vendor_id, uint16_t device_id, const std::string& thread_name);
 
-    virtual ~GPU();
+    virtual ~GPU() = default;
 
-    int renderer() const;
     void add_pid(pid_t pid);
     void print_metrics();
     void start_thread_worker();

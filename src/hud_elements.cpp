@@ -35,98 +35,6 @@
 
 using namespace std;
 
-// Cut from https://github.com/ocornut/imgui/pull/2943
-// Probably move to ImGui
-static float SRGBToLinear(float in)
-{
-    if (in <= 0.04045f)
-        return in / 12.92f;
-    else
-        return powf((in + 0.055f) / 1.055f, 2.4f);
-}
-
-static ImVec4 SRGBToLinear(ImVec4 col)
-{
-    col.x = SRGBToLinear(col.x);
-    col.y = SRGBToLinear(col.y);
-    col.z = SRGBToLinear(col.z);
-    // Alpha component is already linear
-
-    return col;
-}
-
-static float LinearToPQ(float in)
-{
-    const float m1 = 0.1593017578125f;
-    const float m2 = 78.84375f;
-    const float c1 = 0.8359375f;
-    const float c2 = 18.8515625f;
-    const float c3 = 18.6875f;
-    /* target 200 cd/m^2 as our maximum rather than 10000 cd/m^2 */
-    const float targetL = 200.f;
-    const float maxL = 10000.0f;
-
-    in = powf(in * (targetL / maxL), m1);
-    in = (c1 + c2 * in) / (1.0f + c3 * in);
-    return powf(in, m2);
-}
-
-static double dot(const ImVec4& a, const ImVec4& b)
-{
-    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-}
-
-static ImVec4 SRGBtoBT2020(ImVec4 col)
-{
-    const ImVec4 to2020[4] = {
-        {0.627392, 0.32903, 0.0432691, 0.0},
-        {0.0691229, 0.9195232, 0.0113204, 0.0},
-        {0.0164229, 0.088042, 0.8956166, 0.0},
-        {0.0, 0.0, 0.0, 1.0}
-    };
-
-    col.x = dot(to2020[0], col);
-    col.y = dot(to2020[1], col);
-    col.z = dot(to2020[2], col);
-    col.w = dot(to2020[3], col);
-
-    return col;
-}
-
-static ImVec4 LinearToPQ(ImVec4 col)
-{
-    col = SRGBtoBT2020(col);
-
-    col.x = LinearToPQ(col.x);
-    col.y = LinearToPQ(col.y);
-    col.z = LinearToPQ(col.z);
-
-    return col;
-}
-
-static float LinearToHLG(float in)
-{
-    const float a = 0.17883277f;
-    const float b = 0.28466892f;
-    const float c = 0.55991073f;
-
-    if (in <= 1.0f/12.0f)
-        return sqrtf(3.0f * in);
-    else
-        return a * logf(12.0f * in - b) + c;
-}
-
-static ImVec4 LinearToHLG(ImVec4 col)
-{
-    col = SRGBtoBT2020(col);
-
-    col.x = LinearToHLG(col.x);
-    col.y = LinearToHLG(col.y);
-    col.z = LinearToHLG(col.z);
-
-    return col;
-}
-
 template<typename T, typename R = float>
 R format_units(T value, const char*& unit)
 {
@@ -147,21 +55,6 @@ void HudElements::convert_colors(const struct overlay_params& params)
     auto convert = [&params](unsigned color) -> ImVec4 {
         ImVec4 fc = ImGui::ColorConvertU32ToFloat4(color);
         fc.w = params.alpha;
-        if (HUDElements.colors.convert)
-        {
-            switch (params.transfer_function)
-            {
-                case PQ:
-                    fc = SRGBToLinear(fc);
-                    return LinearToPQ(fc);
-                case HLG:
-                    fc = SRGBToLinear(fc);
-                    return LinearToHLG(fc);
-                case SRGB:
-                    return SRGBToLinear(fc);
-                default: break;
-            }
-        }
         return fc;
     };
 
@@ -198,12 +91,6 @@ void HudElements::convert_colors(const struct overlay_params& params)
     style.CellPadding.y = params.cellpadding_y * real_font_size.y;
     style.WindowRounding = params.round_corners;
     style.AntiAliasedLines = false;
-}
-
-void HudElements::convert_colors(bool do_conv, const struct overlay_params& params)
-{
-    HUDElements.colors.convert = do_conv;
-    convert_colors(params);
 }
 
 void HudElements::TextColored(ImVec4 col, const char *fmt, ...){
@@ -449,6 +336,25 @@ void HudElements::cpu_stats(){
             right_aligned_text(text_color, HUDElements.ralign_width, "%d", int(cpuStats.GetCPUDataTotal().percent));
             ImGui::SameLine(0, 1.0f);
             HUDElements.TextColored(HUDElements.colors.text, "%%");
+        }
+
+        if (HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_cpu_max_core_load]){
+            ImguiNextColumnOrNewRow();
+            int max_core_load = int(cpuStats.GetCPUDataTotal().max_core_load);
+            auto load_color = text_color;
+            if (HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_cpu_load_change]){
+                struct LOAD_DATA cpu_data = {
+                    HUDElements.colors.cpu_load_low,
+                    HUDElements.colors.cpu_load_med,
+                    HUDElements.colors.cpu_load_high,
+                    HUDElements.params->cpu_load_value[0],
+                    HUDElements.params->cpu_load_value[1]
+                };
+                load_color = change_on_load_temp(cpu_data, max_core_load);
+            }
+            right_aligned_text(load_color, HUDElements.ralign_width, "%d", max_core_load);
+            ImGui::SameLine(0, 1.0f);
+            HUDElements.TextColored(load_color, "%%");
         }
 
         if (HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_cpu_temp]){
@@ -832,6 +738,26 @@ void HudElements::procmem()
 #endif
 }
 
+void HudElements::cgroup_mem()
+{
+#ifdef __linux__
+    const char* unit = nullptr;
+    uint64_t used = cgroup_mem_used;
+
+    if (!HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_cgroup_mem] || !used)
+        return;
+
+    ImguiNextColumnFirstItem();
+    HUDElements.TextColored(HUDElements.colors.ram, "CGROUP");
+    ImguiNextColumnOrNewRow();
+    right_aligned_text(HUDElements.colors.text, HUDElements.ralign_width, "%.1f", format_units(used, unit));
+    ImGui::SameLine(0, 1.0f);
+    ImGui::PushFont(HUDElements.sw_stats->font_small);
+    HUDElements.TextColored(HUDElements.colors.text, "%s", unit);
+    ImGui::PopFont();
+#endif
+}
+
 void HudElements::fps(){
     if (HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_fps] && !HUDElements.params->enabled[OVERLAY_PARAM_ENABLED_fps_only]){
         ImguiNextColumnFirstItem();
@@ -1033,6 +959,7 @@ void HudElements::frame_timing(){
                 } else {
                     if (ImPlot::BeginPlot("My Plot", ImVec2(width, height), ImPlotFlags_CanvasOnly | ImPlotFlags_NoInputs)) {
                         ImPlotStyle& style = ImPlot::GetStyle();
+                        style.PlotBorderSize = 0.0f;
                         style.Colors[ImPlotCol_PlotBg] = ImVec4(0.92f, 0.92f, 0.95f, 0.00f);
                         style.Colors[ImPlotCol_AxisGrid] = ImVec4(0.0f, 0.0f, 0.0f, 1.0f);
                         style.Colors[ImPlotCol_AxisTick] = ImVec4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -1093,9 +1020,8 @@ void HudElements::media_player(){
     ImguiNextColumnFirstItem();
     uint32_t f_idx = (HUDElements.sw_stats->n_frames - 1) % ARRAY_SIZE(HUDElements.sw_stats->frames_stats);
     uint64_t frame_timing = HUDElements.sw_stats->frames_stats[f_idx].stats[OVERLAY_PLOTS_frame_timing];
-    ImFont scaled_font = *HUDElements.sw_stats->font_text;
-    scaled_font.Scale = HUDElements.params->font_scale_media_player;
-    ImGui::PushFont(&scaled_font);
+    ImGui::PushFont(HUDElements.sw_stats->font_text,
+                    HUDElements.sw_stats->font_text->LegacySize * HUDElements.params->font_scale_media_player);
     {
         std::unique_lock<std::mutex> lck(main_metadata.mtx, std::try_to_lock);
         if (lck.owns_lock())
@@ -1686,12 +1612,16 @@ void HudElements::hdr() {
 }
 
 void HudElements::refresh_rate() {
-    if (HUDElements.refresh > 0) {
+    if (HUDElements.refresh > 0 || HUDElements.scanout_refresh > 0) {
         ImGui::PushFont(HUDElements.sw_stats->font_secondary);
         ImguiNextColumnFirstItem();
         HUDElements.TextColored(HUDElements.colors.engine, "%s", "Display Hz");
         ImguiNextColumnOrNewRow();
-        right_aligned_text(HUDElements.colors.text, HUDElements.ralign_width, "%i", HUDElements.refresh);
+        // gamescope measures the panel's real rate, which VRR moves away from the mode's.
+        if (HUDElements.scanout_refresh > 0)
+            right_aligned_text(HUDElements.colors.text, HUDElements.ralign_width, "%.1f", HUDElements.scanout_refresh);
+        else
+            right_aligned_text(HUDElements.colors.text, HUDElements.ralign_width, "%i", HUDElements.refresh);
         ImGui::PopFont();
     }
 }
@@ -1981,6 +1911,7 @@ void HudElements::sort_elements(const std::pair<std::string, std::string>& optio
         {"arch", {arch}},
         {"wine", {wine}},
         {"procmem", {procmem}},
+        {"cgroup_mem", {cgroup_mem}},
         {"gamemode", {gamemode}},
         {"vkbasalt", {vkbasalt}},
         {"engine_version", {engine_version}},
@@ -2078,6 +2009,8 @@ void HudElements::legacy_elements(const overlay_params* temp_params){
         ordered_functions.push_back({ram, "ram", value});
     if (temp_params->enabled[OVERLAY_PARAM_ENABLED_procmem])
         ordered_functions.push_back({procmem, "procmem", value});
+    if (temp_params->enabled[OVERLAY_PARAM_ENABLED_cgroup_mem])
+        ordered_functions.push_back({cgroup_mem, "cgroup_mem", value});
     if (!temp_params->network.empty())
         ordered_functions.push_back({network, "network", value});
     if (temp_params->enabled[OVERLAY_PARAM_ENABLED_battery])

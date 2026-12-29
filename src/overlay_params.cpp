@@ -18,7 +18,6 @@
 #include <algorithm>
 #include <cctype>
 #include <array>
-#include <atomic>
 #include <functional>
 #include <spdlog/spdlog.h>
 #include <vulkan/vulkan_core.h>
@@ -49,7 +48,14 @@ std::unique_ptr<fpsMetrics> fpsmetrics;
 std::mutex config_mtx;
 std::condition_variable config_cv;
 bool config_ready = false;
-static std::atomic<std::shared_ptr<overlay_params>> g_params;
+static std::shared_ptr<overlay_params> g_params;
+static std::mutex params_mtx;
+// Several threads can reload at once (one notifier per VkInstance, keybinds, instance
+// creation), and every reload rewrites HUDElements, the presets and the logger.
+static std::mutex parse_mtx;
+static std::mutex logger_mtx;
+static std::shared_ptr<Logger> current_logger;
+std::unique_ptr<GPUS> gpus = nullptr;
 std::shared_ptr<fpsLimiter> fps_limiter;
 
 #if __cplusplus >= 201703L
@@ -598,6 +604,7 @@ parse_ftrace(const char *str) {
 #define parse_log_interval(s) parse_unsigned(s)
 #define parse_font_size(s) parse_float(s)
 #define parse_font_size_secondary(s) parse_float(s)
+#define parse_font_size_small(s) parse_float(s)
 #define parse_font_size_text(s) parse_float(s)
 #define parse_font_scale(s) parse_float(s)
 #define parse_background_alpha(s) parse_float(s)
@@ -959,16 +966,31 @@ static std::string verify_pci_dev(std::string pci_dev) {
    return ss.str();
 }
 
+std::shared_ptr<Logger> get_logger() {
+   std::lock_guard lock(logger_mtx);
+   return current_logger;
+}
+
+static void replace_logger(const overlay_params& params) {
+   auto next = std::make_shared<Logger>(params);
+   if (auto previous = get_logger()) {
+      if (previous->is_active())
+         SPDLOG_DEBUG("Stopped logging because config reloaded");
+      previous->retire();
+   }
+   std::lock_guard lock(logger_mtx);
+   current_logger = std::move(next);
+}
+
 void
 parse_overlay_config(struct overlay_params *params,
                   const char *env, bool use_existing_preset)
 {
+   std::lock_guard<std::mutex> parse_lock(parse_mtx);
    SPDLOG_DEBUG("Version: {}", MANGOHUD_VERSION);
    std::vector<int> default_preset = {-1, 0, 1, 2, 3, 4};
    auto preset = std::move(params->preset);
-   int transfer_function = params->transfer_function;
    *params = {};
-   params->transfer_function = transfer_function;
    params->preset = use_existing_preset ? std::move(preset) : default_preset;
    set_param_defaults(params);
    if (!use_existing_preset) {
@@ -1113,6 +1135,9 @@ parse_overlay_config(struct overlay_params *params,
       params->font_size_secondary = params->font_size * coeff;
    }
 
+   if (!params->font_size_small)
+      params->font_size_small = params->font_size * 0.55f;
+
    params->font_params_hash = get_hash(params->font_size,
                                  params->font_size_text,
                                  params->no_small_font,
@@ -1120,7 +1145,8 @@ parse_overlay_config(struct overlay_params *params,
                                  params->font_file_text,
                                  params->font_glyph_ranges,
                                  params->font_scale,
-                                 params->font_size_secondary
+                                 params->font_size_secondary,
+                                 params->font_size_small
                                 );
 
    // check if user specified an env for fps limiter instead
@@ -1171,11 +1197,7 @@ parse_overlay_config(struct overlay_params *params,
    else
       HUDElements.text_column = 1;
 
-   if(logger && logger->is_active()){
-      SPDLOG_DEBUG("Stopped logging because config reloaded");
-      logger->stop_logging();
-   }
-   logger = std::make_unique<Logger>(params);
+   replace_logger(*params);
 #ifdef MANGOAPP
    {
       extern bool new_frame;
@@ -1221,9 +1243,19 @@ parse_overlay_config(struct overlay_params *params,
    }
 
    auto snapshot = std::make_shared<overlay_params>(*params);
-   g_params.store(std::move(snapshot), std::memory_order_release);
+   std::shared_ptr<overlay_params> prev_params;
+   {
+      std::lock_guard<std::mutex> lock(params_mtx);
+      prev_params = std::move(g_params);
+      g_params = std::move(snapshot);
+   }
 
-   fps_limiter = std::make_unique<fpsLimiter>(params->fps_limit_method ? false : true);
+   // a preset switch keeps the limit picked with toggle_fps_limit, unless the preset changes fps_limit
+   size_t fps_limits_idx = 0;
+   if (use_existing_preset && fps_limiter && prev_params && prev_params->fps_limit == params->fps_limit)
+      fps_limits_idx = fps_limiter->limit_index();
+
+   fps_limiter = std::make_unique<fpsLimiter>(params->fps_limit_method ? false : true, fps_limits_idx);
 
    if (!gpus)
       gpus = std::make_unique<GPUS>();
@@ -1240,7 +1272,11 @@ parse_overlay_config(struct overlay_params *params,
 
 std::shared_ptr<overlay_params> get_params() {
     for (;;) {
-        auto p = g_params.load(std::memory_order_acquire);
+        std::shared_ptr<overlay_params> p;
+        {
+            std::lock_guard<std::mutex> lock(params_mtx);
+            p = g_params;
+        }
         if (p) return p;
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
@@ -1293,6 +1329,18 @@ bool parse_preset_config(int preset, struct overlay_params *params){
 void add_to_options(struct overlay_params *params, std::string option, std::string value){
    HUDElements.options.push_back({option, value});
    params->options[option] = value;
+}
+
+// override an earlier option instead of adding a second HUD element for it
+static void set_option(struct overlay_params *params, const std::string& option, const std::string& value){
+   for (auto& o : HUDElements.options) {
+      if (o.first == option) {
+         o.second = value;
+         params->options[option] = value;
+         return;
+      }
+   }
+   add_to_options(params, option, value);
 }
 
 void presets(int preset, struct overlay_params *params, bool inherit) {
@@ -1378,9 +1426,11 @@ void presets(int preset, struct overlay_params *params, bool inherit) {
          add_to_options(params, "present_mode", "0");
          add_to_options(params, "proc_vram", "0");
          add_to_options(params, "procmem", "0");
+         add_to_options(params, "cgroup_mem", "0");
          add_to_options(params, "display_server", "0");
          add_to_options(params, "gpu_efficiency", "0");
          add_to_options(params, "cpu_efficiency", "0");
+         add_to_options(params, "cpu_max_core_load", "0");
 
          // Disable some options if steamdeck / other known handhelds
          if (!gpus)
@@ -1421,6 +1471,7 @@ void presets(int preset, struct overlay_params *params, bool inherit) {
       add_to_options(params, "network", "");
       if (preset == 4) {
          add_to_options(params, "ram_temp", "0");
+         set_option(params, "cgroup_mem", "1");
 #ifdef HAVE_FEX
          add_to_options(params, "fex_stats", "status+apptype+hotthreads+jitload+sigbus+smc+softfloat");
 #endif

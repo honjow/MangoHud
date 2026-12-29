@@ -1,5 +1,8 @@
-#include <systemd/sd-bus.h>
+#include <signal.h>
 #include <cstdint>
+#include <cstdlib>
+#include <cerrno>
+#include <algorithm>
 #include <vector>
 #include <drm/drm_fourcc.h>
 #include <thread>
@@ -10,8 +13,52 @@
 #include <sys/socket.h>
 #include "ipc.h"
 #include "ipc_client.h"
+#include "ipc_abi_hash.h"
 #include "../server/config.h"
 #include "../server/server.h"
+#include "../server/common/helpers.hpp"
+
+static int open_user_bus(sd_bus** ret) {
+    const char* address = std::getenv("DBUS_SESSION_BUS_ADDRESS");
+    std::string fallback;
+    if (!address) {
+        const char* runtime = std::getenv("XDG_RUNTIME_DIR");
+        if (!runtime)
+            return -ENOENT;
+
+        constexpr char hex[] = "0123456789abcdef";
+        fallback = "unix:path=";
+        for (const unsigned char c : std::string(runtime)) {
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                (c >= 'A' && c <= 'Z') || c == '_' || c == '-' || c == '/' || c == '.') {
+                fallback += c;
+            } else {
+                fallback += '%';
+                fallback += hex[c >> 4];
+                fallback += hex[c & 0xf];
+            }
+        }
+        fallback += "/bus";
+        address = fallback.c_str();
+    }
+
+    sd_bus* connection = nullptr;
+    int r = sd_bus_new(&connection);
+    if (r >= 0)
+        r = sd_bus_set_address(connection, address);
+    if (r >= 0)
+        r = sd_bus_set_bus_client(connection, 1);
+    if (r >= 0)
+        r = sd_bus_set_trusted(connection, 1);
+    if (r >= 0)
+        r = sd_bus_start(connection);
+    if (r < 0) {
+        sd_bus_unref(connection);
+        return r;
+    }
+    *ret = connection;
+    return 0;
+}
 
 IPCServer::IPCServer(MangoHudServer* server_) : server(server_) {
     SPDLOG_DEBUG("init IPCServer");
@@ -22,40 +69,65 @@ IPCServer::IPCServer(MangoHudServer* server_) : server(server_) {
     }
 }
 
+void IPCServer::record_server_request() {
+    std::lock_guard lock(clients_mtx);
+    server_request_time = os_time_get_nano();
+}
+
 void IPCServer::start() {
+    idle_since = os_time_get_nano();
     thread = std::thread(&IPCServer::dbus_thread, this);
 }
 
-int IPCServer::on_is_blacklisted(sd_bus_message* message, void* userdata, sd_bus_error*)
+bool IPCServer::should_stop(bool stop_on_idle) {
+    if (stop.load())
+        return true;
+
+    prune_clients();
+    std::lock_guard lock(clients_mtx);
+    const auto now = os_time_get_nano();
+    if (!stop_on_idle || !clients.empty()) {
+        idle_since = now;
+        return false;
+    }
+    if (now - std::max(idle_since, server_request_time) < 5'000'000'000LL)
+        return false;
+
+    SPDLOG_DEBUG("No clients remain; stopping server");
+    return true;
+}
+
+int IPCServer::on_preflight(sd_bus_message* message, void* userdata, sd_bus_error*)
 {
     auto* self = static_cast<IPCServer*>(userdata);
+    self->record_server_request();
     const char* name = nullptr;
     int result = sd_bus_message_read(message, "s", &name);
     if (result <= 0)
         return result < 0 ? result : -EINVAL;
 
-    bool excluded;
-    {
-        std::lock_guard lock(self->server->config->m);
-        excluded = self->server->config->is_blacklisted(name);
-    }
-    return sd_bus_reply_method_return(message, "b", static_cast<int>(excluded));
+    const bool excluded = self->server->config->is_blacklisted(name);
+    return sd_bus_reply_method_return(message, "bt", static_cast<int>(excluded), uint64_t(MANGOHUD_IPC_ABI_HASH));
 }
 
 std::shared_ptr<Client> IPCServer::focused_client(std::string_view display)
 {
-    std::vector<std::shared_ptr<Client>> candidates;
-    {
-        std::lock_guard lock(clients_mtx);
-        candidates = clients;
-    }
+    const auto candidates = snapshot(clients, clients_mtx);
+    std::shared_ptr<Client> only_client;
+    size_t client_count = 0;
 
     for (const auto& client : candidates) {
         std::lock_guard lock(client->m);
-        if (client->active.load() &&
-            client->wayland_display == display && client->focused())
+        if (!client->active.load() || client->output_mode != OutputMode::Layer ||
+            client->wayland_display != display)
+            continue;
+        if (client->focused())
             return client;
+        only_client = client;
+        ++client_count;
     }
+    if (client_count == 1)
+        return only_client;
     return nullptr;
 }
 
@@ -79,31 +151,27 @@ IPCServer::~IPCServer() {
 }
 
 void IPCServer::prune_clients() {
-    std::vector<std::shared_ptr<Client>> clients_;
+    const auto candidates = snapshot(clients, clients_mtx);
+
+    for (const auto& client : candidates) {
+        if (kill(client->pid, 0) != 0)
+            client->active.store(false);
+    }
+
+    std::vector<std::shared_ptr<Client>> retired;
     {
         std::lock_guard lock(clients_mtx);
-        clients_ = clients;
+        std::erase_if(clients, [&](const auto& client) {
+            if (client->active.load())
+                return false;
+            retired.push_back(client);
+            return true;
+        });
     }
 
-    int num_dead = 0;
-    for (auto& client : clients_) {
-        if (kill(client->pid, 0) != 0 || !client->active.load()) {
-            client->active.store(false);
-            num_dead++;
-        }
-    }
-
-    if (num_dead == 0) return;
-
-    std::lock_guard lock(clients_mtx);
-    for (auto it = clients.begin(); it != clients.end(); ) {
-        if (!(*it)->active.load()) {
-            SPDLOG_DEBUG("Client disconnected {}", (*it)->pid);
-            (*it)->stop_and_join();
-            it = clients.erase(it);
-        } else {
-            ++it;
-        }
+    for (const auto& client : retired) {
+        SPDLOG_DEBUG("Client disconnected {}", client->pid);
+        client->stop_and_join();
     }
 }
 
@@ -136,19 +204,10 @@ int IPCServer::on_request_fd(sd_bus_message *m, void *userdata, sd_bus_error *) 
         return r;
     }
 
-    int server_fd2 = dup(server_fd);
-    if (server_fd2 < 0) {
-        sd_bus_unref(client_bus);
-        close(server_fd);
-        close(client_fd);
-        return -errno;
-    }
-
-    r = sd_bus_set_fd(client_bus, server_fd, server_fd2);
+    r = sd_bus_set_fd(client_bus, server_fd, server_fd);
     if (r < 0) {
         sd_bus_unref(client_bus);
         close(server_fd);
-        close(server_fd2);
         close(client_fd);
         return r;
     }
@@ -157,7 +216,6 @@ int IPCServer::on_request_fd(sd_bus_message *m, void *userdata, sd_bus_error *) 
     if (r < 0) {
         sd_bus_unref(client_bus);
         close(client_fd);
-        close(server_fd);
         return r;
     }
 
@@ -184,29 +242,84 @@ int IPCServer::on_request_fd(sd_bus_message *m, void *userdata, sd_bus_error *) 
 
 int IPCServer::on_get_clients(sd_bus_message *m, void *userdata, sd_bus_error *) {
     auto *self = static_cast<IPCServer *>(userdata);
+    self->record_server_request();
 
     auto json = self->server->metrics->clients_json_snapshot();
     return sd_bus_reply_method_return(m, "s", json.c_str());
 }
 
+int IPCServer::on_get_metrics(sd_bus_message *m, void *userdata, sd_bus_error *) {
+    auto *self = static_cast<IPCServer *>(userdata);
+    self->record_server_request();
+    const auto& json = Metrics::metrics_json_catalog();
+    return sd_bus_reply_method_return(m, "s", json.c_str());
+}
+
 int IPCServer::on_get_system(sd_bus_message *m, void *userdata, sd_bus_error *) {
     auto *self = static_cast<IPCServer *>(userdata);
+    self->record_server_request();
 
     auto json = self->server->metrics->system_json_snapshot();
     return sd_bus_reply_method_return(m, "s", json.c_str());
+}
+
+int IPCServer::on_set_option(sd_bus_message* message, void* userdata, sd_bus_error* error) {
+    auto* self = static_cast<IPCServer*>(userdata);
+    self->record_server_request();
+    const char* key = nullptr;
+    const char* value = nullptr;
+    int result = sd_bus_message_read(message, "ss", &key, &value);
+    if (result <= 0)
+        return result < 0 ? result : -EINVAL;
+
+    if (auto reason = self->server->config->set_option(key, value)) {
+        SPDLOG_ERROR("{}", *reason);
+        return sd_bus_error_setf(error, SD_BUS_ERROR_INVALID_ARGS, "%s", reason->c_str());
+    }
+    if (std::string_view(key) == "no_display")
+        self->server->update_visibility();
+    for (const auto& client : snapshot(self->clients, self->clients_mtx))
+        client->send_config();
+    return sd_bus_reply_method_return(message, "");
+}
+
+int IPCServer::on_hide_hud(sd_bus_message *m, void *userdata, sd_bus_error *) {
+    auto *self = static_cast<IPCServer *>(userdata);
+    self->record_server_request();
+    int hidden = 0;
+    int r = sd_bus_message_read(m, "b", &hidden);
+    if (r <= 0)
+        return r < 0 ? r : -EINVAL;
+    self->server->config->hide_hud.store(hidden != 0);
+    self->server->update_visibility();
+    return sd_bus_reply_method_return(m, "");
+}
+
+int IPCServer::on_toggle_hud(sd_bus_message *m, void *userdata, sd_bus_error *) {
+    auto *self = static_cast<IPCServer *>(userdata);
+    self->record_server_request();
+    auto& hidden = self->server->config->hide_hud;
+    bool previous = hidden.load();
+    while (!hidden.compare_exchange_weak(previous, !previous)) {}
+    self->server->update_visibility();
+    return sd_bus_reply_method_return(m, "b", static_cast<int>(!previous));
 }
 
 void IPCServer::dbus_thread() {
     static const sd_bus_vtable vtable[] = {
         SD_BUS_VTABLE_START(0),
         SD_BUS_METHOD("request_fd", "", "h", IPCServer::on_request_fd, SD_BUS_VTABLE_UNPRIVILEGED),
-        SD_BUS_METHOD("is_blacklisted", "s", "b", IPCServer::on_is_blacklisted, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("preflight", "s", "bt", IPCServer::on_preflight, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("get_clients", "", "s", IPCServer::on_get_clients, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("get_metrics", "", "s", IPCServer::on_get_metrics, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_METHOD("get_system", "", "s", IPCServer::on_get_system, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("set_option", "ss", "", IPCServer::on_set_option, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("hide_hud", "b", "", IPCServer::on_hide_hud, SD_BUS_VTABLE_UNPRIVILEGED),
+        SD_BUS_METHOD("toggle_hud", "", "b", IPCServer::on_toggle_hud, SD_BUS_VTABLE_UNPRIVILEGED),
         SD_BUS_VTABLE_END
     };
 
-    int r = sd_bus_open_user(&bus);
+    int r = open_user_bus(&bus);
     if (r >= 0)
         r = sd_bus_add_object_vtable(bus, &slot, kObjPath, kIface, vtable, this);
     if (r >= 0)

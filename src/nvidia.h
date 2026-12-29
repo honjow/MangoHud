@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu.h"
+#include <chrono>
 #ifdef HAVE_NVML
 #include "loaders/loader_nvml.h"
 #endif
@@ -24,7 +25,12 @@ class NVIDIA {
 
         NVIDIA(const char* pciBusId);
         ~NVIDIA() {
-            stop_thread = true;
+            {
+                // see ~GPU_fdinfo(): wake a paused sampler
+                std::lock_guard<std::mutex> lock(metrics_mutex);
+                stop_thread = true;
+            }
+            cond_var.notify_all();
             if (thread.joinable())
                 thread.join();
         };
@@ -78,6 +84,7 @@ class NVIDIA {
         };
 
         void resume() {
+            std::lock_guard<std::mutex> lock(metrics_mutex);
             paused = false;
             cond_var.notify_one();
         }
@@ -93,6 +100,8 @@ class NVIDIA {
 
 #ifdef HAVE_NVML
         nvmlDevice_t device;
+        std::chrono::steady_clock::time_point last_slow_poll = {};
+        gpu_metrics cached_slow_metrics = {};
 
         std::vector<nvmlProcessInfo_v1_t> process_info = {};
 

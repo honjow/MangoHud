@@ -1,12 +1,17 @@
 #include <yaml-cpp/yaml.h>
 #include <string_view>
+#include <unordered_map>
 #include <cstdint>
+#include <cmath>
 #include <spdlog/spdlog.h>
 #include <filesystem>
 
 #include "config.h"
+#include "metrics/metrics.h"
 #include "common/table_structs.h"
 #include "string_utils.h"
+#include "IconsForkAwesome.h"
+#include "icon_lookup.h"
 
 static constexpr const char* default_cell_color = "FFFFFFFF";
 static constexpr const char* default_progress_background_color = "303030FF";
@@ -24,6 +29,33 @@ static bool validate_table(const YAML::Node& table) {
     }
     if (!rows.IsSequence()) {
         SPDLOG_ERROR("rows is not a list");
+        return false;
+    }
+
+    if (const auto padding = table["padding"]) {
+        try {
+            const float value = padding.as<float>();
+            if (!std::isfinite(value) || value < 0.0f) {
+                SPDLOG_ERROR("table padding must be a finite non-negative number");
+                return false;
+            }
+        } catch (const YAML::BadConversion&) {
+            SPDLOG_ERROR("table padding must be a number");
+            return false;
+        }
+    }
+
+    if (const auto trim_background = table["trim_background"]) {
+        try {
+            trim_background.as<bool>();
+        } catch (const YAML::BadConversion&) {
+            SPDLOG_ERROR("table trim_background must be a boolean");
+            return false;
+        }
+    }
+
+    if (const auto font = table["font"]; font && !font.IsScalar()) {
+        SPDLOG_ERROR("table font must be a string");
         return false;
     }
 
@@ -52,20 +84,34 @@ static bool validate_table(const YAML::Node& table) {
     return true;
 }
 
+static YAML::Node config_windows(const YAML::Node& doc) {
+    if (const auto windows = doc["windows"])
+        return windows;
+    if (const auto hud = doc["hud"]; hud && hud.IsMap())
+        return hud["windows"];
+    return YAML::Node(YAML::NodeType::Undefined);
+}
+
 static bool validate_yaml(const YAML::Node& doc) {
-    const auto hud = doc["hud"];
-    if (hud) {
-        const auto windows = hud["windows"];
+    const auto windows = config_windows(doc);
+    if (const auto hud = doc["hud"]) {
+        if (doc["windows"]) {
+            SPDLOG_ERROR("config must define either windows or hud.windows");
+            return false;
+        }
         if (!windows) {
             SPDLOG_ERROR("invalid config: hud.windows missing");
             return false;
         }
+    }
+
+    if (windows) {
         if (!windows.IsSequence()) {
-            SPDLOG_ERROR("hud.windows is not a list");
+            SPDLOG_ERROR("windows is not a list");
             return false;
         }
         if (windows.size() == 0) {
-            SPDLOG_ERROR("hud.windows must contain at least one window");
+            SPDLOG_ERROR("windows must contain at least one window");
             return false;
         }
 
@@ -84,22 +130,6 @@ static bool validate_yaml(const YAML::Node& doc) {
                     background.as<bool>();
                 } catch (const YAML::BadConversion&) {
                     SPDLOG_ERROR("hud window background must be a boolean");
-                    return false;
-                }
-            }
-            const auto padding = window["padding"];
-            if (padding && !padding.IsScalar()) {
-                SPDLOG_ERROR("hud window padding must be a number");
-                return false;
-            }
-            if (padding) {
-                try {
-                    if (padding.as<float>() < 0.0f) {
-                        SPDLOG_ERROR("hud window padding cannot be negative");
-                        return false;
-                    }
-                } catch (const YAML::BadConversion&) {
-                    SPDLOG_ERROR("hud window padding must be a number");
                     return false;
                 }
             }
@@ -127,7 +157,7 @@ static bool validate_yaml(const YAML::Node& doc) {
     return validate_table(doc["hud_table"]);
 }
 
-static MetricRef parse_value(const YAML::Node& v) {
+static MetricRef parse_metric_ref(const YAML::Node& v) {
     if (!v) throw std::runtime_error("missing value");
 
     if (v.IsScalar())
@@ -137,12 +167,27 @@ static MetricRef parse_value(const YAML::Node& v) {
         if (v.size() == 2)
             return { v[0].as<std::string>(), v[1].as<std::string>() };
 
-        if (v.size() == 3)
-            return { v[0].as<std::string>() + std::to_string(v[1].as<int>()),
-                     v[2].as<std::string>() };
+        if (v.size() == 3) {
+            const auto group = v[0].as<std::string>();
+            if (group == "GPU" && v[1].IsScalar() && v[1].Scalar() == "ACTIVE")
+                return {"GPU_ACTIVE", v[2].as<std::string>()};
+            const int index = v[1].as<int>();
+            if (group == "GPU" && (index < 0 || index > 9))
+                throw std::runtime_error("GPU index must be between 0 and 9 or ACTIVE");
+            return {group + std::to_string(index), v[2].as<std::string>()};
+        }
     }
 
     throw std::runtime_error("value must be scalar or sequence");
+}
+
+static MetricRef parse_value(const YAML::Node& node) {
+    auto ref = parse_metric_ref(node);
+    if (ref.a == "GLOBAL" && ref.b == "GPU_NAME")
+        ref = {"GPU_ACTIVE", "NAME"};
+    if (!Metrics::is_known_metric(ref))
+        SPDLOG_WARN("Unknown metric reference {} at line {}", YAML::Dump(node), node.Mark().line + 1);
+    return ref;
 }
 
 static ProgressBound parse_progress_bound(const YAML::Node& v, float fallback) {
@@ -203,6 +248,50 @@ static CellAlign parse_cell_align(const YAML::Node& cell) {
 
 static CellStyle parse_cell_style(const YAML::Node& cell) {
     CellStyle style;
+    if (cell["padding"]) {
+        style.padding = cell["padding"].as<float>();
+        if (!std::isfinite(style.padding) || style.padding < 0.0f)
+            throw std::runtime_error("cell padding must be a finite non-negative number");
+    }
+    if (const auto separator = cell["separator"]) {
+        if (!separator.IsScalar())
+            throw std::runtime_error("separator must be a boolean or string");
+        if (separator.Tag() == "!" || !YAML::convert<bool>::decode(separator, style.separator))
+            style.separator_text = separator.as<std::string>();
+    }
+    if (const auto border = cell["border"]) {
+        const auto set_edge = [&](const YAML::Node& node) {
+            const auto edge = node.as<std::string>();
+            if (edge == "left") style.border.set(BorderLeft);
+            else if (edge == "right") style.border.set(BorderRight);
+            else if (edge == "top") style.border.set(BorderTop);
+            else if (edge == "bottom") style.border.set(BorderBottom);
+            else throw std::runtime_error("unknown border edge: " + edge);
+        };
+        if (border.IsSequence()) {
+            for (const auto& edge : border)
+                set_edge(edge);
+        } else if (border.IsScalar()) {
+            set_edge(border);
+        } else {
+            throw std::runtime_error("border must be an edge or a list of edges");
+        }
+    }
+    if (cell["border_color"])
+        style.border_color = cell["border_color"].as<std::string>();
+    if (const auto border_thickness = cell["border_thickness"]) {
+        const float thickness = border_thickness.as<float>();
+        if (!std::isfinite(thickness))
+            throw std::runtime_error("border thickness must be finite");
+        style.border_thickness = std::max(1.0f, thickness);
+    }
+    if (cell["separator_color"])
+        style.separator_color = cell["separator_color"].as<std::string>();
+    if (cell["separator_thickness"])
+        style.separator_thickness = std::max(1.0f, cell["separator_thickness"].as<float>());
+
+    if (cell["background_color"])
+        style.background_color = cell["background_color"].as<std::string>();
 
     if (cell["font_size"])
         style.font_size = cell["font_size"].as<float>();
@@ -215,6 +304,11 @@ static CellStyle parse_cell_style(const YAML::Node& cell) {
 
     if (cell["truncate"])
         style.truncate = std::max(0, cell["truncate"].as<int>());
+
+    if (cell["value_reserve"] && (cell["value"] || cell["format"])) {
+        style.value_reserve = std::max(0, cell["value_reserve"].as<int>());
+        style.value_reserve_override = true;
+    }
 
     style.align = parse_cell_align(cell);
 
@@ -230,6 +324,7 @@ static bool parse_table_node(hudTable& table, YAML::Node table_node, int font_si
     YAML::Node rows = table_node["rows"];
     table.rows.clear();
     table.font_size = font_size;
+    table.font = table_node["font"] ? table_node["font"].as<std::string>() : std::string();
     std::size_t cols = 0;
     for (auto row : rows) {
         std::vector<MaybeCell> parsed_row;
@@ -237,18 +332,6 @@ static bool parse_table_node(hudTable& table, YAML::Node table_node, int font_si
         for (auto cell : row) {
             if (cell.IsNull()) {
                 parsed_row.push_back(std::nullopt);
-                continue;
-            }
-
-            if (cell["separator"]) {
-                SeparatorCell sc;
-                sc.color = cell["color"] ? cell["color"].as<std::string>() : default_cell_color;
-                if (cell["thickness"])
-                    sc.thickness = std::max(1.0f, cell["thickness"].as<float>());
-                sc.style = parse_cell_style(cell);
-
-                parsed_row.push_back(Cell{sc});
-                append_colspan_placeholders(parsed_row, sc.style);
                 continue;
             }
 
@@ -267,6 +350,23 @@ static bool parse_table_node(hudTable& table, YAML::Node table_node, int font_si
 
                 parsed_row.push_back(Cell{pc});
                 append_colspan_placeholders(parsed_row, pc.style);
+                continue;
+            }
+
+            if (cell["format"]) {
+                FormatCell fc;
+                fc.format = cell["format"].as<std::string>();
+                if (cell["unit"])
+                    fc.unit = cell["unit"].as<std::string>();
+                if (!cell["values"] || !cell["values"].IsSequence())
+                    throw std::runtime_error("format cell values must be a list of metric references");
+                for (const auto& value : cell["values"])
+                    fc.values.push_back(parse_value(value));
+                fc.color = cell["color"] ? cell["color"].as<std::string>() : default_cell_color;
+                fc.style = parse_cell_style(cell);
+
+                parsed_row.push_back(Cell{fc});
+                append_colspan_placeholders(parsed_row, fc.style);
                 continue;
             }
 
@@ -325,6 +425,22 @@ static bool parse_table_node(hudTable& table, YAML::Node table_node, int font_si
                 append_colspan_placeholders(parsed_row, tc.style);
                 continue;
             }
+
+            if (cell["icon"]) {
+                const std::string icon_name = cell["icon"].as<std::string>();
+                const std::string_view icon = lookup_icon(icon_name);
+                TextCell ic;
+                if (!icon.empty()) {
+                    ic.text = std::string(icon);
+                    ic.color = cell["color"] ? cell["color"].as<std::string>() : default_cell_color;
+                    ic.style = parse_cell_style(cell);
+                    parsed_row.push_back(Cell{ic});
+                    append_colspan_placeholders(parsed_row, ic.style);
+                    continue;
+                } else {
+                    SPDLOG_WARN("unknown icon name '{}'", icon_name);
+                }
+            }
         }
 
         cols = std::max(cols, parsed_row.size());
@@ -332,28 +448,56 @@ static bool parse_table_node(hudTable& table, YAML::Node table_node, int font_si
     }
 
     table.cols = cols;
+    table.padding = table_node["padding"] ? table_node["padding"].as<float>() : 0.0f;
     if (table_node["col_gap"])
         table.col_gap = std::max(0.0f, table_node["col_gap"].as<float>());
     if (table_node["row_gap"])
         table.row_gap = table_node["row_gap"].as<float>();
     if (table_node["debug_cell_boxes"])
         table.debug_cell_boxes = table_node["debug_cell_boxes"].as<bool>();
+    if (table_node["trim_background"])
+        table.trim_background = table_node["trim_background"].as<bool>();
     return true;
 }
 
+std::optional<std::string> Config::set_option(std::string_view key, const std::string& text) {
+    const auto spec = possible_.find(key);
+    if (spec == possible_.end())
+        return "unknown option: " + std::string(key);
+    // TODO: Apply blacklist changes to running clients.
+    if (key == "output") {
+        // TODO: Support changing output mode for existing client surfaces.
+        return "output cannot be changed at runtime (yet)";
+    }
+
+    std::optional<Value> value;
+    try {
+        const auto node = spec->second.type == String ? YAML::Node(text) : YAML::Load(text);
+        value = to_value(spec->second, node);
+    } catch (const YAML::Exception&) {
+        return "invalid value for option: " + std::string(key);
+    }
+    if (!value)
+        return "invalid value for option: " + std::string(key);
+
+    {
+        std::lock_guard lock(m);
+        if (key == "no_display")
+            hide_hud.store(std::get<bool>(*value));
+        options_[std::string(key)] = std::move(*value);
+    }
+    return std::nullopt;
+}
+
 bool Config::parse_table_yaml(HudConfig& hud, YAML::Node doc) {
+    const int font_size = get<int>("font_size");
     std::lock_guard lock(m);
     hud.windows.clear();
-
-    const int font_size = get<int>("font_size");
-    const auto hud_node = doc["hud"];
-    if (hud_node) {
-        for (const auto& window_node : hud_node["windows"]) {
+    if (const auto windows = config_windows(doc)) {
+        for (const auto& window_node : windows) {
             HudWindow window;
             if (window_node["background"])
                 window.background = window_node["background"].as<bool>();
-            if (window_node["padding"])
-                window.padding = window_node["padding"].as<float>();
             if (window_node["position"])
                 window.position = {window_node["position"][0].as<float>(), window_node["position"][1].as<float>()};
             parse_table_node(window.table, window_node["table"], font_size);
@@ -370,6 +514,7 @@ bool Config::parse_table_yaml(HudConfig& hud, YAML::Node doc) {
 }
 
 void Config::parse_table(std::string file) {
+    std::error_code ec;
     auto load_default = [&]() -> void {
         try {
             YAML::Node def = YAML::Load(std::string{HudYaml});
@@ -387,7 +532,7 @@ void Config::parse_table(std::string file) {
     };
 
     try {
-        if (!std::filesystem::exists(file)) {
+        if (!std::filesystem::exists(file, ec)) {
             SPDLOG_DEBUG("Config file doesn't exist, falling back to default");
             update(YAML::Node());
             load_default();
@@ -405,6 +550,8 @@ void Config::parse_table(std::string file) {
         }
 
         parse_table_yaml(*hud, doc);
+        if (doc["hud"])
+            SPDLOG_WARN("hud.windows is deprecated; move windows to the top level");
         return;
 
     } catch (const YAML::BadFile& e) {

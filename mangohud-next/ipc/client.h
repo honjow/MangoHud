@@ -1,5 +1,10 @@
 #pragma once
+#include "work_signal.h"
+#include <algorithm>
+#include <atomic>
+#include "../render/colors.h"
 #include <cstdint>
+#include <chrono>
 #include <mutex>
 #include <deque>
 #include <string>
@@ -10,11 +15,11 @@
 #include <memory>
 #include <future>
 #include <vector>
+#include <utility>
 #include "../render/renderer.h"
 #include "protocol.h"
 #include <poll.h>
-#include <systemd/sd-bus.h>
-#include <sys/eventfd.h>
+#include <sd-bus.h>
 
 constexpr size_t   FT_MAX = 200;
 constexpr uint64_t KEEP_NS = 500000000ULL;
@@ -30,6 +35,7 @@ enum class SampleType : uint8_t {
 enum class OutputMode : uint8_t {
     App,
     Layer,
+    Inject,
 };
 
 struct Sample {
@@ -39,6 +45,7 @@ struct Sample {
 };
 
 struct SampleStats {
+public:
     mutable std::mutex m;
     std::deque<Sample> samples;
     std::vector<float> frametimes = std::vector<float>(FT_MAX, 0.0f);
@@ -47,6 +54,7 @@ struct SampleStats {
     uint64_t seq_last = 0, t_last = 0;
     uint64_t dropped = 0;
     double previous_fps = 0;
+    std::pair<float, float> previous_minmax_frametime{0.0f, 0.0f};
     bool have_prev = false;
 
     void add_sample(SampleType type, uint64_t seq, uint64_t t_ns) {
@@ -69,6 +77,7 @@ struct SampleStats {
             have_prev = true;
         }
 
+        last_sample_received = std::chrono::steady_clock::now();
         samples.push_back({type, seq, t_ns});
         while (samples.size() > 2 && (t_ns - samples.front().t_ns) > KEEP_NS)
             samples.pop_front();
@@ -80,22 +89,7 @@ struct SampleStats {
 
     float avg_fps() {
         std::lock_guard lock(m);
-        if (samples.size() < 2) return previous_fps;
-
-        const auto& b = samples.back();
-
-        if (last_fps_update != 0 &&
-            (b.t_ns - last_fps_update) < 500000000ULL) {
-            return previous_fps;
-        }
-
-        const auto& a = samples.front();
-        uint64_t dseq = b.seq - a.seq;
-        uint64_t dt   = b.t_ns - a.t_ns;
-        if (dseq == 0 || dt == 0) return previous_fps;
-
-        previous_fps = (float)(1e9 * (double)dseq / (double)dt);
-        last_fps_update = b.t_ns;
+        update_stats();
         return previous_fps;
     }
 
@@ -104,9 +98,62 @@ struct SampleStats {
         return fps > 0 ? 1000.f / fps : 0.f;
     }
 
+    uint64_t frame_count() const {
+        std::lock_guard lock(m);
+        return n_samples ? seq_last + 1 : 0;
+    }
+
+    std::pair<float, float> minmax_frametime() {
+        std::lock_guard lock(m);
+        update_stats();
+        return previous_minmax_frametime;
+    }
+
     std::vector<float> frametimes_copy() const {
         std::lock_guard lock(m);
         return frametimes;
+    }
+
+private:
+    std::chrono::steady_clock::time_point last_sample_received{};
+
+    void update_stats() {
+        if (have_prev && std::chrono::steady_clock::now() - last_sample_received >
+                         std::chrono::nanoseconds(KEEP_NS)) {
+            previous_fps = 0;
+            previous_minmax_frametime = {0.0f, 0.0f};
+            last_fps_update = 0;
+            have_prev = false;
+            samples.clear();
+            return;
+        }
+        if (samples.size() < 2) return;
+
+        const auto& b = samples.back();
+
+        if (last_fps_update != 0 &&
+            (b.t_ns - last_fps_update) < KEEP_NS) {
+            return;
+        }
+
+        const auto& a = samples.front();
+        uint64_t dseq = b.seq - a.seq;
+        uint64_t dt   = b.t_ns - a.t_ns;
+        if (dseq == 0 || dt == 0) return;
+
+        previous_fps = (float)(1e9 * (double)dseq / (double)dt);
+        float min = 0.0f, max = 0.0f;
+        for (size_t i = 1; i < samples.size(); ++i) {
+            const auto& prev = samples[i - 1];
+            const auto& current = samples[i];
+            const float ft_ms = (double)(current.t_ns - prev.t_ns) /
+                                (double)(current.seq - prev.seq) / 1e6;
+            if (i == 1 || ft_ms < min)
+                min = ft_ms;
+            max = std::max(max, ft_ms);
+        }
+        previous_minmax_frametime = {min, max};
+        last_fps_update = b.t_ns;
     }
 };
 
@@ -122,13 +169,14 @@ public:
     std::string name;
     std::string pEngineName;
     std::string vulkanDriver;
-    std::string gpuName;
     uint32_t resolutionWidth = 0;
     uint32_t resolutionHeight = 0;
+    HDR hdr;
+    int32_t anti_lag_status = -1;
     std::vector<std::string> focused_seats;
     bool x11_focused = false;
     std::string wayland_display;
-    OutputMode output_mode = OutputMode::App;
+    OutputMode output_mode = OutputMode::Inject;
     std::unique_ptr<Renderer> renderer;
     std::shared_ptr<Wayland> wayland;
     IPCServer* ipc;
@@ -136,10 +184,18 @@ public:
     sd_bus* bus;
     sd_bus_slot* slot;
     std::atomic<bool> active {true};
+    std::atomic<uint64_t> buffer_generation{0};
     std::atomic<uint64_t> hud_seq{0};
     std::atomic<bool> stop {false};
 
     Client(pid_t pid_, IPCServer* ipc_, MangoHudServer* server_, sd_bus* bus_);
+
+    std::string active_gpu() const {
+        const int idx = active_gpu_index.load(std::memory_order_relaxed);
+        if (idx < 0 || idx > 9)
+            return {};
+        return "GPU" + std::to_string(idx);
+    }
 
     bool focused() const {
         return x11_focused || !focused_seats.empty();
@@ -154,7 +210,7 @@ public:
 
     void init(std::shared_ptr<Client>& shared);
     void send_dmabuf(const std::vector<BufferSet>& buffers, uint32_t width, uint32_t height,
-                     ExportMethod method);
+                     ExportMethod method, uint64_t generation, int64_t render_minor);
     void send_config();
     static int on_connect(sd_bus_message* m, void* userdata, sd_bus_error* ret_error);
     void set_dead();
@@ -164,6 +220,10 @@ public:
     ~Client();
 
 private:
+    int64_t app_render_minor = -1;
+    std::atomic<int> active_gpu_index{-1};
+    void update_active_gpu(int64_t minor);
+
     std::thread thread;
     sd_bus_slot* handshake_slot = nullptr;
     sd_bus_slot* frame_samples_slot = nullptr;
@@ -171,11 +231,7 @@ private:
     sd_bus_slot* spdlog_slot = nullptr;
     sd_bus_slot* frame_slot = nullptr;
     sd_bus_slot* import_failed_slot = nullptr;
-    sd_event* event = nullptr;
-    sd_event_source* stop_src = nullptr;
-    sd_event_source* work_src = nullptr;
-    int stop_eventfd = -1;
-    int work_eventfd = -1;
+    WorkSignal work_signal;
     std::mutex work_mtx;
     std::queue<std::packaged_task<void()>> work_q;
     std::shared_ptr<spdlog::logger> logger;
@@ -183,7 +239,7 @@ private:
 
     void dbus_thread();
     void send_dmabuf_ipc(const std::vector<BufferSet>& buffers, uint32_t width, uint32_t height,
-                         ExportMethod method);
+                         ExportMethod method, uint64_t generation, int64_t render_minor);
     void send_dmabuf_wayland(const std::vector<BufferSet>& buffers, uint32_t width, uint32_t height,
                              ExportMethod method);
     std::shared_ptr<Wayland> ensure_wayland();
@@ -196,18 +252,14 @@ private:
     static int on_frame(sd_bus_message* m, void* userdata, sd_bus_error*);
     static int on_import_failed(sd_bus_message* m, void* userdata, sd_bus_error*);
     static int on_bus_disconnected(sd_bus_message *m, void *userdata, sd_bus_error *ret_error);
-    static int on_stop_event(sd_event_source *s, int fd, uint32_t revents, void *userdata);
-    static int on_work_event(sd_event_source *s, int fd, uint32_t revents, void *userdata);
+    void process_work();
     template <class F>
     void post(F&& fn) {
         {
             std::lock_guard<std::mutex> lock(work_mtx);
             work_q.emplace(std::forward<F>(fn));
         }
-
-        uint64_t one = 1;
-        ssize_t n = write(work_eventfd, &one, sizeof(one));
-        (void)n;
+        work_signal.notify();
     }
     void wait_on_fences();
 };
